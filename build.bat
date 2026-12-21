@@ -2,6 +2,10 @@
 setlocal
 cd /d "%~dp0"
 
+rem "build.bat setup prebuilt" only packs the ZeroZip.exe, build\ZeroZipShell.dll and build\ZeroZip.msix
+rem already there (CI signs them first), without compiling anything.
+if /i "%1"=="setup" if /i "%2"=="prebuilt" goto :setup
+
 for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
 if not defined VSDIR (
     echo MSVC build tools not found.
@@ -47,7 +51,7 @@ if "%1"=="test" (
 )
 
 rem The Windows 11 right-click entry: a small DLL Explorer loads, and the package that registers
-rem it. Both are built into ZeroZip.exe, which installs them when the menu is turned on.
+rem it. Both are installed next to ZeroZip.exe, by the installer.
 cl %CFLAGS% /LD /Fobuild\ src\shell.cpp /Fe:build\ZeroZipShell.dll ^
    /link /DEF:src\shell.def /OPT:REF shell32.lib shlwapi.lib ole32.lib advapi32.lib || exit /b 1
 if exist build\package rmdir /s /q build\package
@@ -60,3 +64,20 @@ cl %CFLAGS% /Fobuild\ src\main.cpp src\gfx.cpp src\engine.cpp build\zerozip.res 
    /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF user32.lib ole32.lib shell32.lib shlwapi.lib dwmapi.lib advapi32.lib ^
    d2d1.lib dwrite.lib kernel32.lib || exit /b 1
 echo Built ZeroZip.exe
+
+if /i "%1"=="setup" goto :setup
+exit /b 0
+
+:setup
+rem The installer: Inno Setup 6.7 or newer, build\ZeroZip-<version>-setup.exe.
+set "ISCC="
+set "PF86=%ProgramFiles(x86)%"
+for %%d in ("%LOCALAPPDATA%\Programs\Inno Setup 7" "%PF86%\Inno Setup 7" "%ProgramFiles%\Inno Setup 7" "%LOCALAPPDATA%\Programs\Inno Setup 6" "%PF86%\Inno Setup 6" "%ProgramFiles%\Inno Setup 6") do (
+    if not defined ISCC if exist "%%~d\ISCC.exe" set "ISCC=%%~d\ISCC.exe"
+)
+if not defined ISCC for /f "delims=" %%i in ('where ISCC.exe 2^>nul') do if not defined ISCC set "ISCC=%%i"
+if not defined ISCC (
+    echo Inno Setup not found. Install Inno Setup 6.7 or newer ^(winget install JRSoftware.InnoSetup^), or put ISCC.exe on PATH.
+    exit /b 1
+)
+"%ISCC%" installer\ZeroZip.iss || exit /b 1

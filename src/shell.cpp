@@ -17,17 +17,19 @@ constexpr CLSID kClsid = {0x5d1f1c3e, 0x6a51, 0x4f6e, {0x9c, 0x1b, 0x2f, 0x7a, 0
 long g_objects = 0;
 HMODULE g_module = nullptr;
 
-// Where ZeroZip.exe is now; it writes this each time it starts. If it's missing, the copy
-// kept next to this DLL is used.
+// The ZeroZip.exe this DLL was installed with, next to it. If that's gone, the path the
+// installer recorded in the registry.
 std::wstring ExePath() {
     wchar_t path[MAX_PATH * 2];
+    GetModuleFileNameW(g_module, path, MAX_PATH * 2);
+    PathRemoveFileSpecW(path);
+    std::wstring beside = std::wstring(path) + L"\\ZeroZip.exe";
+    if (GetFileAttributesW(beside.c_str()) != INVALID_FILE_ATTRIBUTES) return beside;
     DWORD size = sizeof path;
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\ZeroZip", L"Path", RRF_RT_REG_SZ, nullptr, path, &size) == ERROR_SUCCESS &&
         GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
         return path;
-    GetModuleFileNameW(g_module, path, MAX_PATH * 2);
-    PathRemoveFileSpecW(path);
-    return std::wstring(path) + L"\\ZeroZip.exe";
+    return beside;
 }
 
 // Zips, the parts of split ones (Game.zip.001, .002, ... and Game.z01, .z02, ...),
