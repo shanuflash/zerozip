@@ -34,17 +34,19 @@ constexpr UINT WM_APP_FIT = WM_APP + 3;        // wParam: client height wanted, 
 constexpr UINT WM_APP_MENU = WM_APP + 4;       // wParam: how switching the right-click menu went
 constexpr UINT_PTR kTick = 1;                  // frames while extracting
 constexpr UINT_PTR kAnim = 2;                  // busy bar while a zip is read
+constexpr UINT_PTR kCaret = 3;                 // the password field's caret blinking
+constexpr size_t kMaxPassword = 256;
 constexpr double GiB = 1024.0 * 1024 * 1024;
 
 // Segoe Fluent Icons / Segoe MDL2 Assets
 constexpr wchar_t kGlyphDownload[] = L"\xE896", kGlyphFolder[] = L"\xE8B7", kGlyphDrive[] = L"\xEDA2",
                   kGlyphCheck[] = L"\xE73E", kGlyphError[] = L"\xEB90", kGlyphWarning[] = L"\xE7BA",
                   kGlyphPause[] = L"\xE769", kGlyphPlay[] = L"\xE768", kGlyphArrow[] = L"\xE72A",
-                  kGlyphClose[] = L"\xE711";
+                  kGlyphClose[] = L"\xE711", kGlyphKey[] = L"\xE192", kGlyphEye[] = L"\xE7B3", kGlyphEyeOff[] = L"\xED1A";
 
 enum class Screen { Home, Reading, Ready, Running, End };
 enum class EndKind { Done, Stopped, Problem, CantOpen };
-enum Id { kNone, kBrowse, kChange, kCancel, kExtract, kPause, kStop, kOpen, kAnother, kResume, kRetry, kMenu };
+enum Id { kNone, kBrowse, kChange, kCancel, kExtract, kPause, kStop, kOpen, kAnother, kResume, kRetry, kMenu, kPassword, kReveal, kUnlock };
 enum class Kind { Primary, Ghost, Icon };
 enum class Tone { Good, Warn, Bad };
 
@@ -60,6 +62,9 @@ Screen g_screen = Screen::Home;
 EndKind g_end = EndKind::Done;
 std::wstring g_endText, g_zip, g_zipName, g_zipDest;   // the zip being read, what to call it, and the folder asked for
 Analysis g_a;
+bool g_namesHidden = false;                 // a RAR whose file names are encrypted: nothing is known until it's unlocked
+std::wstring g_password;                    // for the archive on screen only; wiped when it's left, never saved
+bool g_showPw = false, g_caretOn = false, g_caretTimer = false, g_active = true;
 std::atomic<int> g_reading{0};
 unsigned g_readSeq = 0;                     // only the latest read's result is used
 ULONGLONG g_animStart = 0;
@@ -271,7 +276,57 @@ void Detail(float x, float y, float w, const std::wstring& label, const std::wst
 
 // ---- screens ---------------------------------------------------------------------------
 
-bool CanExtract() { return g_a.problemCount == 0 && g_a.minFree >= int64_t(g_a.margin) && g_reading == 0; }
+bool CanExtract() {
+    return g_a.problemCount == 0 && g_a.minFree >= int64_t(g_a.margin) && g_reading == 0 && (!g_a.encrypted || g_a.passwordOk);
+}
+
+// A password is asked for, and the field has the keyboard.
+bool Locked() { return g_screen == Screen::Ready && g_a.encrypted && !g_a.passwordOk; }
+bool Editing() { return Locked() && g_focus == kPassword; }
+
+void Wipe(std::wstring& s) {
+    if (!s.empty()) SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
+    s.clear();
+}
+
+void WipePassword() { Wipe(g_password); }
+
+// The password field, drawn by hand like the rest, with its Unlock button beside it. Returns its height.
+constexpr float kFieldH = 44;
+
+float DrawLock(float x, float y, float w) {
+    const Theme& t = g_gfx.theme;
+    std::wstring unlock = L"Unlock";
+    float bw = ButtonWidth(unlock, Kind::Primary), fw = w - bw - 10;
+    D2D1_RECT_F f = Card(R(x, y, fw, kFieldH));
+    g_hits.push_back({kPassword, f, true});
+    bool focus = g_focus == kPassword;
+    if (focus) g_gfx.Stroke(f, t.accent, 12, 1.5f);
+    if (focus && g_keyboard) g_gfx.Stroke(D2D1::RectF(f.left - 3, f.top - 3, f.right + 3, f.bottom + 3), t.accentLine, 15, 2);
+    g_gfx.Text(kGlyphKey, Font::Icon16, R(x + 16, y + 13, 18, 18), t.text2);
+
+    D2D1_RECT_F eye = R(f.right - 8 - 32, y + 6, 32, 32);   // show or hide the characters
+    g_hits.push_back({kReveal, eye, true});
+    if (g_hover == kReveal) g_gfx.Fill(eye, t.ghostHover, 8);
+    g_gfx.Text(g_showPw ? kGlyphEyeOff : kGlyphEye, Font::Icon16, R(eye.left, eye.top + 7, 32, 18),
+               g_hover == kReveal || g_showPw ? t.text1 : t.text2, Align::Center);
+    if (g_keyboard && g_focus == kReveal)
+        g_gfx.Stroke(D2D1::RectF(eye.left - 3, eye.top - 3, eye.right + 3, eye.bottom + 3), t.accentLine, 11, 2);
+
+    float left = x + 46, right = eye.left - 4, avail = right - left;
+    std::wstring shown = g_showPw ? g_password : std::wstring(g_password.size(), L'\u2022');
+    float tw = shown.empty() ? 0 : g_gfx.TextWidth(shown, Font::Body);
+    float shift = std::max(0.f, tw - avail + 3);   // a long one slides left, so the caret stays in view
+    g_gfx.PushClip(R(left, y + 2, avail + 2, kFieldH - 4));
+    if (shown.empty()) g_gfx.Text(L"Password", Font::Body, R(left, y + 12, avail, 20), t.text3);
+    else g_gfx.Text(shown, Font::Body, R(left - shift, y + 12, tw + 8, 20), t.text1);
+    if (focus && g_active && g_caretOn) g_gfx.Line({left + tw - shift + 1, y + 12}, {left + tw - shift + 1, y + 32}, t.text1, 1.5f);
+    g_gfx.PopClip();
+    Wipe(shown);
+
+    Button(kUnlock, f.right + 10, y + (kFieldH - kButtonH) / 2, unlock, Kind::Primary, !g_password.empty());
+    return kFieldH;
+}
 
 float DrawHome(float W) {
     const Theme& t = g_gfx.theme;
@@ -335,12 +390,28 @@ float DrawReady(float W) {
     const Theme& t = g_gfx.theme;
     const Analysis& a = g_a;
     float x = kPad, w = W - 2 * kPad, y = kPad;
-    g_gfx.Text(a.name, Font::Subtitle, R(x, y, w, 28), t.text1);
+    bool locked = a.encrypted && !a.passwordOk, unlocked = a.encrypted && a.passwordOk;
+    float badgeW = unlocked ? g_gfx.TextWidth(L"Unlocked", Font::BodyStrong) + 40 : 0;   // as Badge sizes itself
+    g_gfx.Text(a.name, Font::Subtitle, R(x, y, w - (unlocked ? badgeW + 12 : 0), 28), t.text1);
+    if (unlocked) Badge(x + w - badgeW, y + 1, Tone::Good, L"Unlocked");
     std::wstring parts = a.parts > 1 ? L"  \u00b7  " + Plural(a.parts, L"part", L"parts") : L"";
-    g_gfx.Text(Fmt(double(a.zipBytes)) + L" \u2192 " + Fmt(double(a.unpacked)) + L"  \u00b7  " + Plural(a.files, L"file", L"files") +
-                   parts,
-               Font::Mono, R(x, y + 32, w, 18), t.text2);
+    if (g_namesHidden)
+        g_gfx.Text(L"Its file names are hidden until you enter the password", Font::Body, R(x, y + 31, w, 20), t.text2);
+    else
+        g_gfx.Text(Fmt(double(a.zipBytes)) + L" \u2192 " + Fmt(double(a.unpacked)) + L"  \u00b7  " + Plural(a.files, L"file", L"files") +
+                       parts,
+                   Font::Mono, R(x, y + 32, w, 18), t.text2);
     y += 66;
+
+    if (locked) {
+        y += (a.badPassword ? Notice(x, y, w, Tone::Bad, L"Wrong password", L"Check it and try again.")
+                            : Notice(x, y, w, Tone::Warn, L"Password protected", L"")) + 10;
+        y += DrawLock(x, y, w) + 16;
+        if (g_namesHidden) {   // no list, no plan: nothing more until it's unlocked
+            Buttons(W - kPad, y, {{kCancel, L"Cancel"}}, Kind::Ghost);
+            return y + kButtonH;
+        }
+    }
 
     std::wstring vol = VolumeName();
     if (a.problemCount) {
@@ -804,16 +875,35 @@ void LoadMenu() {
     if (g_menu && MenuCommand() != v) SetMenu(true);
 }
 
+// The caret blinks only while the field has the keyboard.
+void SyncCaret() {
+    bool want = Editing();
+    if (want && !g_caretTimer) {
+        SetTimer(g_hwnd, kCaret, 530, nullptr);
+        g_caretTimer = g_caretOn = true;
+    } else if (!want && g_caretTimer) {
+        KillTimer(g_hwnd, kCaret);
+        g_caretTimer = g_caretOn = false;
+    }
+}
+
 void Go(Screen s) {
     if (s == Screen::Home) {
         LoadDrives();
         g_readSeq++;   // a read still going is no longer wanted
+        WipePassword();
+        g_showPw = false;
         KillTimer(g_hwnd, kAnim);
         if (!g_running) SetTaskbar(TBPF_NOPROGRESS);
     }
     g_screen = s;
     g_focus = kNone;
     g_hover = g_press = kNone;
+    if (Locked()) {   // the password field is where the keyboard goes
+        g_focus = kPassword;
+        g_keyboard = false;
+    }
+    SyncCaret();
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -830,8 +920,13 @@ void ShowEnd(EndKind kind, std::wstring text) {
     Go(Screen::End);
 }
 
-void Read(std::wstring zip, std::wstring dest) {
+// `same`: reading the archive that's already open again (a new folder, a resume, an unlock), so its password stays.
+void Read(std::wstring zip, std::wstring dest, bool same = false) {
     if (g_running) return;
+    if (!same) {
+        WipePassword();
+        g_showPw = false;
+    }
     g_zip = zip;
     g_zipName = ArchiveName(zip);
     g_zipDest = dest;
@@ -841,15 +936,16 @@ void Read(std::wstring zip, std::wstring dest) {
     SetTimer(g_hwnd, kAnim, 33, nullptr);
     Go(Screen::Reading);
     g_reading++;
-    std::thread([zip, dest, seq] {
+    std::thread([zip, dest, seq, pw = g_password]() mutable {
         auto* r = new AnalysisResult{seq, false, {}, {}};
         try {
-            r->ok = Analyze(zip, dest, r->a, r->err);
+            r->ok = Analyze(zip, dest, r->a, r->err, pw);
         } catch (const std::bad_alloc&) {
             r->err = L"The zip's file list is too large to read.";
         } catch (const std::exception&) {
             r->err = L"The zip couldn't be read.";
         }
+        Wipe(pw);
         if (!PostMessageW(g_hwnd, WM_APP_ANALYSIS, 0, (LPARAM)r)) delete r;
         g_reading--;
     }).detach();
@@ -861,6 +957,16 @@ void OnAnalysis(AnalysisResult* r) {
         KillTimer(g_hwnd, kAnim);
         if (r->ok) {
             g_a = std::move(r->a);
+            g_namesHidden = false;
+            if (g_a.badPassword) WipePassword();   // start the next try empty
+            Go(Screen::Ready);
+        } else if (r->a.encrypted) {   // a RAR with hidden file names: all there is to show is the password prompt
+            g_a = std::move(r->a);
+            if (g_a.name.empty()) g_a.name = g_zipName;
+            g_a.zip = g_zip;
+            g_a.dest = g_zipDest;
+            g_namesHidden = true;
+            if (g_a.badPassword) WipePassword();
             Go(Screen::Ready);
         } else {
             ShowEnd(EndKind::CantOpen, r->err);
@@ -936,7 +1042,7 @@ void StartRun() {
     SetTimer(g_hwnd, kTick, 33, nullptr);   // 30 fps while extracting
     Go(Screen::Running);
     std::wstring zip = g_a.zip, dest = g_a.dest;
-    g_worker = std::thread([zip, dest] {
+    g_worker = std::thread([zip, dest, pw = g_password]() mutable {
         auto* r = new RunResult{false, false, {}};
         try {
             r->ok = g_ex.Run(
@@ -946,12 +1052,13 @@ void StartRun() {
                     g_shared = p;
                 },
                 [](const std::wstring&, uint64_t, FileResult) {},
-                r->err);
+                r->err, pw);
         } catch (const std::bad_alloc&) {
             r->err = L"ZeroZip ran out of memory. Everything done so far is kept; open it again to resume.";
         } catch (const std::exception&) {
             r->err = L"Something went wrong. Everything done so far is kept; open it again to resume.";
         }
+        Wipe(pw);
         r->stopped = !r->ok && r->err.empty();
         if (!PostMessageW(g_hwnd, WM_APP_DONE, 0, (LPARAM)r)) delete r;
     });
@@ -967,6 +1074,7 @@ void OnDone(RunResult* r) {
     g_paused = false;
     SetTaskbar(r->ok || r->stopped ? TBPF_NOPROGRESS : TBPF_ERROR, 1, 1);
     if (r->ok) {
+        WipePassword();
         ShowEnd(EndKind::Done, L"Extracted to " + Compact(g_a.dest, 290));
     } else if (r->stopped) {
         ShowEnd(EndKind::Stopped, L"Open it again any time to continue.");
@@ -1022,7 +1130,7 @@ void Click(int id) {
         case kAnother: Go(Screen::Home); break;   // also abandons a read in progress
         case kChange: {
             std::wstring d = Pick(true, g_a.dest);
-            if (!d.empty()) Read(g_a.zip, d);
+            if (!d.empty()) Read(g_a.zip, d, true);
             break;
         }
         case kExtract:
@@ -1039,8 +1147,19 @@ void Click(int id) {
             g_ex.Stop();
             break;
         case kOpen: ShellExecuteW(g_hwnd, L"open", g_a.dest.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
-        case kResume: Read(g_a.zip, g_a.dest); break;
-        case kRetry: Read(g_zip, g_zipDest); break;
+        case kResume: Read(g_a.zip, g_a.dest, true); break;
+        case kRetry: Read(g_zip, g_zipDest, true); break;
+        case kPassword:
+            g_focus = kPassword;
+            g_keyboard = false;
+            break;
+        case kReveal:
+            g_showPw = !g_showPw;
+            if (!g_keyboard) g_focus = kPassword;   // a click on it leaves you typing
+            break;
+        case kUnlock:
+            if (Locked() && !g_password.empty()) Read(g_a.zip, g_a.dest, true);
+            break;
         case kMenu:
             g_menuNote.clear();
             if (!g_modernMenu) {
@@ -1051,6 +1170,7 @@ void Click(int id) {
             }
             break;
     }
+    SyncCaret();
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -1065,8 +1185,29 @@ int HitAt(LPARAM lp) {
 // so it takes a click or an explicit Tab to it.
 int DefaultButton() {
     for (auto& h : g_hits)
-        if (h.enabled && (h.id == kBrowse || h.id == kOpen || h.id == kResume || h.id == kRetry)) return h.id;
+        if (h.enabled && (h.id == kBrowse || h.id == kOpen || h.id == kResume || h.id == kRetry || h.id == kUnlock)) return h.id;
     return kNone;
+}
+
+void PastePassword() {   // the first line of the clipboard's text
+    if (!OpenClipboard(g_hwnd)) return;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+            size_t n = GlobalSize(h) / sizeof(wchar_t);
+            for (size_t i = 0; i < n && p[i] && p[i] != L'\r' && p[i] != L'\n' && g_password.size() < kMaxPassword; i++)
+                if (p[i] >= 32 && p[i] != 127) g_password.push_back(p[i]);
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+}
+
+void EraseLast() {
+    size_t n = g_password.size();
+    if (!n) return;
+    size_t cut = n >= 2 && (g_password[n - 1] & 0xFC00) == 0xDC00 && (g_password[n - 2] & 0xFC00) == 0xD800 ? 2 : 1;   // a surrogate pair goes together
+    SecureZeroMemory(&g_password[n - cut], cut * sizeof(wchar_t));
+    g_password.resize(n - cut);
 }
 
 void MoveFocus(bool back) {
@@ -1079,6 +1220,7 @@ void MoveFocus(bool back) {
                                : (size_t(at - ids.begin()) + (back ? ids.size() - 1 : 1)) % ids.size();
     g_focus = ids[i];
     g_keyboard = true;
+    SyncCaret();
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -1151,6 +1293,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_KEYDOWN:
+            if (Editing()) {   // typing goes to the field; Enter there is Unlock, and Space is a character
+                bool repeat = (lp & 0x40000000) != 0;
+                bool ctrl = GetKeyState(VK_CONTROL) < 0;
+                bool edited = false;
+                if (wp == VK_BACK) {
+                    if (ctrl) WipePassword();
+                    else EraseLast();
+                    edited = true;
+                } else if (wp == 'V' && ctrl) {
+                    if (!repeat) PastePassword();
+                    edited = true;
+                } else if (wp == VK_RETURN) {
+                    if (!repeat) Click(kUnlock);
+                    return 0;
+                } else if (wp == VK_SPACE) {
+                    return 0;
+                }
+                if (edited) {
+                    g_caretOn = true;
+                    SetTimer(hwnd, kCaret, 530, nullptr);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
             if (lp & 0x40000000) return 0;   // a held key repeats; never let that press a button
             if (wp == VK_TAB) {
                 MoveFocus(GetKeyState(VK_SHIFT) < 0);
@@ -1163,6 +1329,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 Click(kBrowse);
             }
             return 0;
+        case WM_CHAR:
+            if (Editing() && wp >= 32 && wp != 127 && g_password.size() < kMaxPassword) {
+                g_password.push_back(wchar_t(wp));
+                g_caretOn = true;
+                SetTimer(hwnd, kCaret, 530, nullptr);   // restarts the blink, so the caret shows while typing
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT && g_hover == kPassword) {
+                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                return TRUE;
+            }
+            break;
+        case WM_ACTIVATE:
+            g_active = LOWORD(wp) != WA_INACTIVE;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
         case WM_DROPFILES: {
             UINT n = DragQueryFileW(HDROP(wp), 0, nullptr, 0);
             std::wstring path(n, L'\0');
@@ -1174,6 +1358,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
+            if (wp == kCaret) g_caretOn = !g_caretOn;
             if (wp == kTick && g_running) {
                 Pull();
                 Animate();
@@ -1224,6 +1409,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_DESTROY:
+            WipePassword();
             PostQuitMessage(0);
             return 0;
     }
@@ -1260,6 +1446,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                              h, nullptr, nullptr, inst, nullptr);
     if (!g_hwnd || !g_gfx.Init(g_hwnd, inst, IDR_FONT_SANS, IDR_FONT_MONO)) return 1;
     g_gfx.SetDpi(GetDpiForWindow(g_hwnd));
+    g_password.reserve(kMaxPassword + 1);   // it never reallocates, so no stray copies of it are left behind
     StyleTitleBar();
 
     CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_taskbar));
