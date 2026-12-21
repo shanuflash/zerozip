@@ -22,7 +22,7 @@ struct Theme {
     D2D1_COLOR_F track;
 };
 
-enum class Font { Caption, Body, BodyStrong, Subtitle, Title, Mono, Icon16, Icon20, Icon28 };
+enum class Font { Caption, Body, BodyStrong, Subtitle, Title, Mono, Icon12, Icon16, Icon20, Icon28 };
 enum class Align { Left, Center, Right };
 
 class Gfx {
@@ -71,6 +71,6 @@ private:
     ComPtr<ID2D1HwndRenderTarget> rt_;
     ComPtr<ID2D1SolidColorBrush> brush_;
     ComPtr<ID2D1StrokeStyle> dash_, round_;
-    ComPtr<IDWriteTextFormat> formats_[9];
+    ComPtr<IDWriteTextFormat> formats_[10];
     std::wstring sans_, mono_, icons_;
 };
