@@ -3,13 +3,15 @@
 Needs the `zstandard` package. Run after `build.bat test`:
     python tests/run_tests.py
 """
-import ctypes, hashlib, os, random, shutil, struct, subprocess, tempfile, threading, warnings, zipfile, zlib
+import ctypes, hashlib, hmac, os, random, shutil, struct, subprocess, tempfile, threading, warnings, zipfile, zlib
 
 import zstandard
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZZ = os.path.join(ROOT, "build", "zztest.exe")
-RAR = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "WinRAR", "Rar.exe")   # makes the RAR test archives
+WINRAR_DIR = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "WinRAR")
+RAR = os.path.join(WINRAR_DIR, "Rar.exe")   # makes the RAR test archives
+WINRAR = os.path.join(WINRAR_DIR, "WinRAR.exe")   # makes the WinZip AES test archives; Rar.exe can't write zips
 
 
 def dos_time(t=(2024, 5, 17, 13, 45, 30)):
@@ -94,6 +96,176 @@ def write_spanned(stem, entries, part):
     return names
 
 
+# ---- encrypted zips, written here so the engine isn't tested against its own idea of the format ----
+
+def deflate(data):
+    c = zlib.compressobj(6, zlib.DEFLATED, -15)
+    return c.compress(data) + c.flush()
+
+
+class ZipCryptoStream:
+    """Traditional PKWARE encryption: three keys stepped by every plaintext byte."""
+    def __init__(self, password):
+        self.k = [305419896, 591751049, 878082192]
+        for b in password:
+            self.step(b)
+
+    @staticmethod
+    def crc(c, b):
+        return zlib.crc32(bytes([b]), c ^ 0xFFFFFFFF) ^ 0xFFFFFFFF   # the plain table step, with no inversions
+
+    def step(self, c):
+        k = self.k
+        k[0] = self.crc(k[0], c)
+        k[1] = ((k[1] + (k[0] & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+        k[2] = self.crc(k[2], k[1] >> 24)
+
+    def encrypt(self, data):
+        out = bytearray()
+        for p in data:
+            t = (self.k[2] | 2) & 0xFFFF
+            out.append(p ^ (((t * (t ^ 1)) >> 8) & 0xFF))
+            self.step(p)
+        return bytes(out)
+
+
+def write_zipcrypto_zip(path, entries, password, seed=1):
+    """entries: (name, data or None for a folder, method 0 or 8, data_descriptor). With a data
+    descriptor (flag bit 3) the check byte in the header is the high byte of the time, not the CRC."""
+    tm, dt = dos_time()
+    rnd = random.Random(seed)
+    cd = b""
+    with open(path, "wb") as f:
+        for name, data, method, desc in entries:
+            raw = name.encode("utf-8")
+            data = data or b""
+            comp = deflate(data) if method == 8 else data
+            crc = zlib.crc32(data)
+            flags = 0x800
+            if name.endswith("/"):
+                crypt = comp
+            else:
+                flags |= 1 | (8 if desc else 0)
+                head = rnd.randbytes(11) + bytes([(tm >> 8) & 0xFF if desc else crc >> 24])
+                crypt = ZipCryptoStream(password).encrypt(head + comp)
+            off = f.tell()
+            f.write(struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, flags, method, tm, dt, 0 if desc else crc,
+                                0 if desc else len(crypt), 0 if desc else len(data), len(raw), 0))
+            f.write(raw + crypt)
+            if desc:
+                f.write(struct.pack("<IIII", 0x08074B50, crc, len(crypt), len(data)))
+            attrs = 0x10 if name.endswith("/") else 0x20
+            cd += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, flags, method, tm, dt, crc, len(crypt), len(data),
+                              len(raw), 0, 0, 0, 0, attrs, off) + raw
+        cdo = f.tell()
+        f.write(cd)
+        f.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, len(entries), len(entries), len(cd), cdo, 0))
+
+
+def _aes_sbox():
+    sbox, p, q = [0] * 256, 1, 1
+    while True:
+        p = (p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)) & 0xFF
+        q ^= (q << 1) & 0xFF
+        q ^= (q << 2) & 0xFF
+        q ^= (q << 4) & 0xFF
+        q ^= 0x09 if q & 0x80 else 0
+        rot = lambda v, n: ((v << n) | (v >> (8 - n))) & 0xFF
+        sbox[p] = q ^ rot(q, 1) ^ rot(q, 2) ^ rot(q, 3) ^ rot(q, 4) ^ 0x63
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    return sbox
+
+
+SBOX = _aes_sbox()
+
+
+def _xtime(a):
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+
+
+def aes_round_keys(key):
+    nk = len(key) // 4
+    w, rcon = [list(key[4 * i:4 * i + 4]) for i in range(nk)], 1
+    for i in range(nk, 4 * (nk + 7)):
+        t = list(w[i - 1])
+        if i % nk == 0:
+            t = [SBOX[b] for b in t[1:] + t[:1]]
+            t[0] ^= rcon
+            rcon = _xtime(rcon)
+        elif nk > 6 and i % nk == 4:
+            t = [SBOX[b] for b in t]
+        w.append([a ^ b for a, b in zip(w[i - nk], t)])
+    return [sum(w[4 * r:4 * r + 4], []) for r in range(nk + 7)]
+
+
+def aes_encrypt_block(rks, block):
+    s = [b ^ k for b, k in zip(block, rks[0])]
+    for r in range(1, len(rks)):
+        s = [SBOX[b] for b in s]
+        s = [s[4 * ((c + row) % 4) + row] for c in range(4) for row in range(4)]   # shift rows
+        if r < len(rks) - 1:   # mix columns
+            m = []
+            for c in range(4):
+                a = s[4 * c:4 * c + 4]
+                m += [_xtime(a[i]) ^ _xtime(a[(i + 1) % 4]) ^ a[(i + 1) % 4] ^ a[(i + 2) % 4] ^ a[(i + 3) % 4] for i in range(4)]
+            s = m
+        s = [a ^ b for a, b in zip(s, rks[r])]
+    return bytes(s)
+
+
+# FIPS-197's example, so the AES above is known to be right before anything is built with it.
+for _n, _want in ((16, "69c4e0d86a7b0430d8cdb78070b4c55a"), (24, "dda97ca4864cdfe06eaf70a0ec0d7191"),
+                  (32, "8ea2b7ca516745bfeafc49904b496089")):
+    assert aes_encrypt_block(aes_round_keys(bytes(range(_n))), bytes.fromhex("00112233445566778899aabbccddeeff")).hex() == _want
+
+
+def aes_ctr(key, data):
+    """WinZip's counter mode: the keystream block is AES of a 16-byte little-endian counter from 1."""
+    rks, out = aes_round_keys(key), bytearray()
+    for i in range(0, len(data), 16):
+        ks = aes_encrypt_block(rks, (i // 16 + 1).to_bytes(16, "little"))
+        out += bytes(a ^ b for a, b in zip(data[i:i + 16], ks))
+    return bytes(out)
+
+
+def write_aes_zip(path, entries, password, tamper=None):
+    """WinZip AES. entries: (name, data or None for a folder, method 0 or 8, version 1 or 2, strength 1/2/3).
+    AE-1 stores the CRC, AE-2 stores 0. `tamper` names an entry to flip one bit of the ciphertext of."""
+    tm, dt = dos_time()
+    cd = b""
+    with open(path, "wb") as f:
+        for name, data, method, ver, strength in entries:
+            raw = name.encode("utf-8")
+            data = data or b""
+            comp = deflate(data) if method == 8 else data
+            if name.endswith("/"):
+                payload, real, extra, crc, flags = comp, method, b"", 0, 0x800
+            else:
+                klen = {1: 16, 2: 24, 3: 32}[strength]
+                salt = bytes((i * 37 + strength) & 0xFF for i in range(klen // 2))
+                dk = hashlib.pbkdf2_hmac("sha1", password, salt, 1000, 2 * klen + 2)
+                ct = aes_ctr(dk[:klen], comp)
+                mac = hmac.new(dk[klen:2 * klen], ct, "sha1").digest()[:10]
+                if name == tamper:
+                    ct = bytes([ct[0] ^ 1]) + ct[1:]
+                payload = salt + dk[2 * klen:] + ct + mac
+                extra = struct.pack("<HHHHBH", 0x9901, 7, ver, 0x4541, strength, method)
+                crc = zlib.crc32(data) if ver == 1 else 0
+                real, flags = 99, 0x801
+            off = f.tell()
+            f.write(struct.pack("<IHHHHHIIIHH", 0x04034B50, 51, flags, real, tm, dt, crc, len(payload), len(data), len(raw),
+                                len(extra)))
+            f.write(raw + extra + payload)
+            attrs = 0x10 if name.endswith("/") else 0x20
+            cd += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 51, 51, flags, real, tm, dt, crc, len(payload), len(data),
+                              len(raw), len(extra), 0, 0, 0, attrs, off) + raw + extra
+        cdo = f.tell()
+        f.write(cd)
+        f.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, len(entries), len(entries), len(cd), cdo, 0))
+
+
 def blob(n, seed):
     r = random.Random(seed)
     words = [bytes(r.randrange(97, 123) for _ in range(r.randrange(3, 9))) for _ in range(200)]
@@ -149,6 +321,7 @@ def expect_tree(dest, expected):
 
 
 def main():
+    os.environ.pop("ZEROZIP_TEST_PASSWORD", None)   # only the tests that mean to give a password do
     work = tempfile.mkdtemp(prefix="zztest-")
     big = blob(23 << 20, 1)          # several 4 MiB chunks
     rnd = noise(9 << 20, 2)
@@ -235,7 +408,9 @@ def main():
     # entries that would fail partway block the run and leave the zip alone
     for name, ents, why in (
         ("evil.zip", [("../evil.txt", b"x", 0, 0)], "unsafe path"),
-        ("locked.zip", [("a.txt", b"x", 0, 1)], "password protected"),
+        ("strong.zip", [("a.txt", b"x", 0, 0x40)], "PKWARE strong encryption"),
+        ("strong-cd.zip", [("a.txt", b"x", 0, 0x2000)], "PKWARE strong encryption"),
+        ("aes-bare.zip", [("a.txt", b"x", 99, 1)], "damaged AES"),
         ("lzma.zip", [("a.txt", b"x", 14, 0)], "LZMA"),
         ("long.zip", [("d/" + "n" * 252 + ".txt", b"x", 0, 0)], "name too long"),
         ("clash.zip", [("a", b"file", 0, 0), ("a/b.txt", b"x", 0, 0)], "same name"),
@@ -521,6 +696,212 @@ def main():
         assert not any(os.path.exists(p) for p in parts)
     ok("hole-punch mode works across the parts of a split zip")
 
+    # ---- passwords ----
+    secret = "Tr0ub4dor&3"
+
+    def snap(p):
+        with open(p, "rb") as f:
+            return os.path.getsize(p), sha(f.read())
+
+    def pw_env(password, punch_over=None):
+        env = dict(os.environ)
+        env["ZEROZIP_TEST_PASSWORD"] = password
+        if punch_over:
+            env["ZEROZIP_TEST_PUNCH_OVER"] = str(punch_over)
+        return env
+
+    def zip_password_flow(z, d, exp, right, wrong, env_extra=None):
+        """An encrypted zip: the plan says what it needs, a missing or wrong password stops a run
+        before anything is touched, and the right one extracts it all."""
+        extra = {"ZEROZIP_TEST_PUNCH_OVER": str(env_extra)} if env_extra else {}
+        none_env = dict(os.environ, **extra)
+        code, out = run("plan", z, d, env=none_env)
+        assert code == 0 and "encrypted=1 passwordOk=0 badPassword=0" in out and "problems=0" in out, out
+        code, out = run("plan", z, d, env=pw_env(wrong, env_extra))
+        assert code == 0 and "encrypted=1 passwordOk=0 badPassword=1" in out, out
+        code, out = run("plan", z, d, env=pw_env(right, env_extra))
+        assert code == 0 and "encrypted=1 passwordOk=1 badPassword=0" in out and "problems=0" in out, out
+        before = snap(z)
+        code, out = run("run", z, d, env=none_env)
+        assert code == 1 and "This zip is password protected." in out, out
+        code, out = run("run", z, d, env=pw_env(wrong, env_extra))
+        assert code == 1 and "The password is wrong." in out, out
+        assert snap(z) == before and not os.path.exists(z + ".zerozip") and not os.path.exists(d), out
+        code, out = run("run", z, d, env=pw_env(right, env_extra))
+        assert code == 0 and out.strip().endswith("done"), out
+        expect_tree(d, exp)
+        assert not os.path.exists(z) and not os.path.exists(z + ".zerozip")
+
+    zc_files = {
+        "Sec/": None,
+        "Sec/notes.txt": blob(60000, 31),
+        "Sec/data.bin": noise(40000, 32),
+        "Sec/more.txt": blob(30000, 33),
+        "Sec/empty.dat": b"",
+    }
+    zc_how = {"Sec/notes.txt": (8, False), "Sec/data.bin": (0, True), "Sec/more.txt": (8, False)}   # data.bin has flag bit 3
+    zc_entries = [(n, d, *zc_how.get(n, (0, False))) for n, d in zc_files.items()]
+
+    def zipcrypto(name, password):
+        p = os.path.join(work, name)
+        write_zipcrypto_zip(p, zc_entries, password)
+        return p
+
+    zipcrypto_z = zipcrypto("zc.zip", secret.encode())
+    zip_password_flow(zipcrypto_z, os.path.join(work, "zc-out"), zc_files, secret, "nope")
+    ok("ZipCrypto zip: right password extracts it, wrong or none leaves the zip untouched")
+
+    # The password's encoding isn't stored in the zip, so UTF-8, the ANSI page and the OEM page are tried.
+    word = "pässwörd"
+    for kind, codec in (("utf-8", "utf-8"), ("ansi", "mbcs"), ("oem", "cp%d" % ctypes.windll.kernel32.GetOEMCP())):
+        z = zipcrypto("zc-" + kind + ".zip", word.encode(codec))
+        zip_password_flow(z, os.path.join(work, "zc-out-" + kind), zc_files, word, word + "!")
+    ok("ZipCrypto password typed with non-ASCII letters works whichever way the zip encoded it")
+
+    # a damaged byte inside a ZipCrypto file fails its CRC, with nothing removed
+    z = os.path.join(work, "zc-damaged.zip")
+    write_zipcrypto_zip(z, [("Sec/data.bin", zc_files["Sec/data.bin"], 0, True)], secret.encode())
+    with open(z, "r+b") as f:
+        f.seek(30 + len("Sec/data.bin") + 20000)
+        b = f.read(1)
+        f.seek(-1, 1)
+        f.write(bytes([b[0] ^ 1]))
+    before = snap(z)
+    code, out = run("run", z, os.path.join(work, "zc-out-d"), env=pw_env(secret))
+    assert code == 1 and "failed its check" in out and "Nothing was removed" in out and snap(z) == before, out
+    ok("ZipCrypto file that fails its CRC is refused with nothing removed")
+
+    # WinZip AES written here: all three strengths, AE-1 (CRC kept) and AE-2 (no CRC), deflate and store
+    aes_files = {
+        "Py/": None,
+        "Py/a128-ae1.txt": blob(20000, 41),
+        "Py/b192-ae2.txt": blob(25000, 42),
+        "Py/c256-ae2.bin": noise(30000, 43),
+        "Py/d256-ae1.bin": noise(10000, 44),
+        "Py/e128-ae2-empty.dat": b"",
+    }
+    aes_how = {"Py/a128-ae1.txt": (8, 1, 1), "Py/b192-ae2.txt": (8, 2, 2), "Py/c256-ae2.bin": (0, 2, 3),
+               "Py/d256-ae1.bin": (0, 1, 3), "Py/e128-ae2-empty.dat": (8, 2, 1)}
+    aes_entries = [(n, d, *aes_how.get(n, (0, 0, 0))) for n, d in aes_files.items()]
+    z = os.path.join(work, "aes-py.zip")
+    write_aes_zip(z, aes_entries, secret.encode())
+    zip_password_flow(z, os.path.join(work, "aes-py-out"), aes_files, secret, "nope")
+    ok("WinZip AES zip (128/192/256 bit, AE-1 and AE-2): right password extracts it, wrong or none leaves it untouched")
+
+    # AE-2 has no CRC: a file still in the zip is extracted again on resume, a cut one is trusted by size
+    z = os.path.join(work, "aes-resume.zip")
+    write_aes_zip(z, aes_entries, secret.encode())
+    d = os.path.join(work, "aes-resume-out")
+    code, out = run("run", z, d, "--stop-after", "2", env=pw_env(secret))
+    assert code == 3 and "stopped" in out, out
+    nxt = "Py/c256-ae2.bin"   # the next file the run would do: still in the zip
+    os.makedirs(os.path.dirname(os.path.join(d, *nxt.split("/"))), exist_ok=True)
+    with open(os.path.join(d, *nxt.split("/")), "wb") as f:
+        f.write(b"\xaa" * len(aes_files[nxt]))   # the right size, the wrong content
+    code, out = run("plan", z, env=pw_env(secret))
+    assert "resuming=1" in out and "encrypted=1 passwordOk=1" in out and "present=2" in out, out
+    code, out = run("run", z, d)
+    assert code == 1 and "password protected" in out, out
+    code, out = run("run", z, d, env=pw_env(secret))
+    assert code == 0 and out.count("ok   ") == 2 and ("wrote " + nxt) in out, out
+    expect_tree(d, aes_files)
+    ok("AE-2 resume: cut files trusted by size, a leftover one still in the zip extracted again, and a password asked for")
+
+    # one flipped bit: AE-2 has no CRC, so only the authentication code can catch it
+    z = os.path.join(work, "aes-tamper.zip")
+    write_aes_zip(z, [("T/stored.bin", noise(30000, 45), 0, 2, 3)], secret.encode(), tamper="T/stored.bin")
+    before = snap(z)
+    code, out = run("plan", z, os.path.join(work, "aes-tamper-out"), env=pw_env(secret))
+    assert code == 0 and "encrypted=1 passwordOk=0 badPassword=1" in out, out
+    code, out = run("run", z, os.path.join(work, "aes-tamper-out"), env=pw_env(secret))
+    assert code == 1 and "failed its check" in out and "Nothing was removed" in out and snap(z) == before, out
+    ok("AES file with a flipped bit fails its authentication code, with nothing removed")
+
+    # WinRAR's own WinZip AES zips (AES-256)
+    if not os.path.exists(WINRAR):
+        print("--  WinZip AES tests with WinRAR skipped: WinRAR.exe isn't installed")
+    else:
+        asrc = os.path.join(work, "aes-src")
+        wr_files = {n: d for n, d in files.items() if n != "Game/CON.txt"}
+        for n, data in wr_files.items():
+            path = os.path.join(asrc, *n.split("/"))
+            if data is None:
+                os.makedirs(path, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "wb").write(data)
+
+        def make_winrar_zip(name, src, *args):
+            out = os.path.join(work, name)
+            subprocess.run([WINRAR, "a", "-afzip", "-p" + secret, "-ibck", "-y", "-ep1", "-r", *args, out, os.path.join(src, "Game")],
+                           check=True, capture_output=True)
+            with zipfile.ZipFile(out) as zf:
+                assert any(i.compress_type == 99 for i in zf.infolist()), "WinRAR didn't make an AES zip"
+            return out
+
+        z = make_winrar_zip("wr-aes.zip", asrc)
+        zip_password_flow(z, os.path.join(work, "wr-aes-out"), wr_files, secret, "nope")
+        ok("WinRAR's AES zip: right password extracts it, wrong or none leaves it untouched")
+
+        z = make_winrar_zip("wr-aes-resume.zip", asrc)
+        d = os.path.join(work, "wr-aes-out2")
+        code, out = run("run", z, d, "--stop-after", "3", env=pw_env(secret))
+        assert code == 3 and "stopped" in out and os.path.exists(z + ".zerozip"), out
+        size = os.path.getsize(z)
+        code, out = run("plan", z, env=pw_env("nope"))
+        assert "resuming=1" in out and "encrypted=1 passwordOk=0 badPassword=1" in out, out
+        code, out = run("run", z, d, env=pw_env("nope"))
+        assert code == 1 and "The password is wrong." in out and os.path.getsize(z) == size, out
+        code, out = run("run", z, d, env=pw_env(secret))
+        assert code == 0 and "done" in out, out
+        expect_tree(d, wr_files)
+        assert not os.path.exists(z)
+        ok("WinRAR's AES zip stopped partway resumes with the password, and not with a wrong one")
+
+        # hole-punch mode on an encrypted zip: a small file is decrypted in full first, then the big one is freed as it goes
+        psrc = os.path.join(work, "aes-punch-src")
+        os.makedirs(os.path.join(psrc, "Game"))
+        small, huge = blob(100000, 46), noise(200 << 20, 47)
+        open(os.path.join(psrc, "Game", "small.txt"), "wb").write(small)
+        open(os.path.join(psrc, "Game", "zz-huge.bin"), "wb").write(huge)
+        z = make_winrar_zip("wr-aes-punch.zip", psrc, "-m0")
+        with zipfile.ZipFile(z) as zf:   # the big file is last, so it is the first one a run does
+            assert max(zf.infolist(), key=lambda i: i.header_offset).filename.endswith("zz-huge.bin")
+        d = os.path.join(work, "wr-aes-out3")
+        penv = pw_env(secret, 1 << 20)
+        code, out = run("plan", z, d, env=penv)
+        assert "sparse=1" in out and "punchFiles=1" in out and "passwordOk=1" in out, out
+        code, out = run("run", z, d, env=pw_env("nope", 1 << 20))
+        assert code == 1 and "The password is wrong." in out and not os.path.exists(d), out
+        lowest = [os.path.getsize(z)]
+        done = threading.Event()
+
+        def watch_alloc():
+            while not done.is_set():
+                try:
+                    lowest[0] = min(lowest[0], allocated(z))
+                except OSError:
+                    pass
+                done.wait(0.02)
+        t = threading.Thread(target=watch_alloc)
+        t.start()
+        code, out = run("run", z, d, env=penv)
+        done.set()
+        t.join()
+        assert code == 0 and "done" in out, out
+        expect_tree(d, {"Game/small.txt": small, "Game/zz-huge.bin": huge})
+        assert lowest[0] < 150 << 20, "zip space was never freed mid-file (lowest %d)" % lowest[0]
+        ok("hole-punch mode on an AES zip: password tested first, then zip space freed mid-file (zip down to %d MB)" % (lowest[0] >> 20))
+        shutil.rmtree(psrc, ignore_errors=True)
+        shutil.rmtree(d, ignore_errors=True)
+
+    # hole-punch mode on a ZipCrypto zip: the smallest file is decrypted and checked before any is freed
+    z = os.path.join(work, "zc-punch.zip")   # the biggest file is last, so a run starts on it
+    write_zipcrypto_zip(z, [e for e in zc_entries if e[0] != "Sec/notes.txt"] + [e for e in zc_entries if e[0] == "Sec/notes.txt"],
+                        secret.encode())
+    zip_password_flow(z, os.path.join(work, "zc-out-p"), zc_files, secret, "nope", env_extra=40000)
+    ok("hole-punch mode on a ZipCrypto zip")
+
     # RAR, made by WinRAR's own Rar.exe when it's installed
     if not os.path.exists(RAR):
         print("--  RAR tests skipped: WinRAR's Rar.exe isn't installed")
@@ -625,13 +1006,78 @@ def main():
         code, out = run("run", vols[0], os.path.join(work, "rar-out4"))
         assert code == 1 and os.path.basename(vols[2]) in out and "missing" in out, out
         assert [os.path.getsize(v) for v in vols if os.path.exists(v)] == sizes
-        locked = make_rar("rar-locked", "-psecret")
-        code, out = run("plan", locked[0], os.path.join(work, "rar-out5"))
-        assert "password protected" in out, out
-        locked = make_rar("rar-locked-names", "-hpsecret")
-        code, out = run("plan", locked[0], os.path.join(work, "rar-out5"))
-        assert code == 1 and "password protected" in out, out
-        ok("a RAR with a volume missing, or a password, is refused untouched")
+        ok("a RAR with a volume missing is refused untouched")
+
+        def rar_password_flow(vols, d, exp, right, wrong, names=False):
+            """An encrypted RAR: the plan says what it needs, a missing or wrong password stops a run
+            with every volume still in place, and the right one extracts it all. `names` is for
+            encrypted file names, which can't be listed without the password."""
+            sizes = {v: os.path.getsize(v) for v in vols}
+            if names:
+                code, out = run("plan", vols[0], d)
+                assert code == 1 and "This RAR is password protected." in out, out
+                assert "encrypted=1 passwordOk=0 badPassword=0 name=Game.rar" in out, out
+                code, out = run("plan", vols[0], d, env=pw_env(wrong))
+                assert code == 1 and "The password is wrong." in out, out
+                assert "encrypted=1 passwordOk=0 badPassword=1 name=Game.rar" in out, out
+            else:
+                code, out = run("plan", vols[0], d)
+                assert code == 0 and "encrypted=1 passwordOk=0 badPassword=0" in out and "problems=0" in out, out
+                code, out = run("plan", vols[0], d, env=pw_env(wrong))
+                assert code == 0 and "encrypted=1 passwordOk=0 badPassword=1" in out, out
+            code, out = run("plan", vols[0], d, env=pw_env(right))
+            assert code == 0 and "encrypted=1 passwordOk=1 badPassword=0" in out and "problems=0" in out, out
+            code, out = run("run", vols[0], d)
+            assert code == 1 and "This RAR is password protected." in out, out
+            code, out = run("run", vols[0], d, env=pw_env(wrong))
+            assert code == 1 and "The password is wrong." in out, out
+            assert {v: os.path.getsize(v) for v in vols if os.path.exists(v)} == sizes, out
+            assert not os.path.exists(d) and not [f for f in os.listdir(os.path.dirname(vols[0])) if f.endswith(".zerozip")], out
+            code, out = run("run", vols[0], d, env=pw_env(right))
+            assert code == 0 and out.strip().endswith("done"), out
+            expect_tree(d, exp)
+            assert not any(os.path.exists(v) for v in vols)
+
+        vols = make_rar("rar-pw-vols", "-v4m", "-p" + secret)
+        rar_password_flow(vols, os.path.join(work, "rar-pw-out1"), rar_expected, secret, "nope")
+        vols = make_rar("rar-pw-one", "-p" + secret)
+        rar_password_flow(vols, os.path.join(work, "rar-pw-out2"), rar_expected, secret, "nope")
+        ok("RAR with encrypted files, in volumes and in one file: right password extracts it, wrong or none leaves it untouched")
+
+        vols = make_rar("rar-pw-names", "-v4m", "-hp" + secret)
+        rar_password_flow(vols, os.path.join(work, "rar-pw-out3"), rar_expected, secret, "nope", names=True)
+        vols = make_rar("rar-pw-names1", "-hp" + secret)
+        rar_password_flow(vols, os.path.join(work, "rar-pw-out4"), rar_expected, secret, "nope", names=True)
+        ok("RAR with encrypted file names can't be listed without the password, and extracts with it")
+
+        vols = make_rar("rar-pw-solid", "-v4m", "-s", "-p" + secret)
+        code, out = run("plan", vols[0], os.path.join(work, "rar-pw-out5"), env=pw_env("nope"))
+        assert code == 0 and "encrypted=1 passwordOk=0 badPassword=1" in out, out
+        code, out = run("run", vols[0], os.path.join(work, "rar-pw-out5"), env=pw_env("nope"))
+        assert code == 1 and "The password is wrong." in out and all(os.path.exists(v) for v in vols), out
+        code, out = run("run", vols[0], os.path.join(work, "rar-pw-out5"), env=pw_env(secret))
+        assert code == 0 and "done" in out, out
+        expect_tree(os.path.join(work, "rar-pw-out5"), rar_expected)
+        ok("a solid RAR with a password")
+
+        # WinRAR 7 can't make RAR 4 archives (-ma4 is gone), so RAR4's password path isn't covered here.
+
+
+        vols = make_rar("rar-pw-resume", "-v4m", "-p" + secret)
+        d = os.path.join(work, "rar-pw-out7")
+        code, out = run("run", vols[0], d, "--stop-after", "3", env=pw_env(secret))
+        assert code == 3 and "stopped" in out, out
+        left = [v for v in vols if os.path.exists(v)]
+        assert left and len(left) < len(vols), left
+        sizes = [os.path.getsize(v) for v in left]
+        code, out = run("run", left[0], d)
+        assert code == 1 and "This RAR is password protected." in out and [os.path.getsize(v) for v in left] == sizes, out
+        code, out = run("plan", left[0], env=pw_env(secret))
+        assert "resuming=1" in out and "encrypted=1 passwordOk=1" in out, out
+        code, out = run("run", left[0], d, env=pw_env(secret))
+        assert code == 0 and "done" in out, out
+        expect_tree(d, rar_expected)
+        ok("an encrypted RAR stopped partway resumes with the password")
 
         vols = make_rar("rar-blake", "-v4m", "-htb")
         d = os.path.join(work, "rar-out6")

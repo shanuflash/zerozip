@@ -14,6 +14,7 @@
 
 #include <winioctl.h>
 
+#include "zipcrypt.h"
 #include "../third_party/miniz/miniz.h"
 #include "../third_party/unrar/dll.hpp"
 #define ZSTD_STATIC_LINKING_ONLY   // for ZSTD_WINDOWLOG_MAX
@@ -629,6 +630,8 @@ bool ParseTail(const uint8_t* buf, size_t len, uint64_t base, const std::vector<
         const uint8_t* name = c + 46;
         const uint8_t* x = name + nlen;
         z.name = Decode(name, nlen, (z.flags & 0x800) != 0);
+        uint8_t aesStrength = 0;   // from WinZip's 0x9901 field: the vendor version, strength and real method
+        uint16_t aesVersion = 0, aesMethod = 0;
         for (size_t q = 0; q + 4 <= xlen;) {
             uint16_t id = rd16(x + q), sz = rd16(x + q + 2);
             const uint8_t* d = x + q + 4;
@@ -641,11 +644,27 @@ bool ParseTail(const uint8_t* buf, size_t len, uint64_t base, const std::vector<
                 if (start == 0xFFFF && r + 4 <= sz) { start = rd32(d + r); r += 4; }
             } else if (id == 0x7075 && sz >= 5 && !(z.flags & 0x800)) {
                 if (rd32(d + 1) == Crc32(0, name, nlen)) z.name = Decode(d + 5, sz - 5u, true);
+            } else if (id == 0x9901 && sz >= 7 && rd16(d + 2) == 0x4541) {   // "AE"
+                aesVersion = rd16(d);
+                aesStrength = d[4];
+                aesMethod = rd16(d + 5);
             }
             q += 4u + sz;
         }
         z.size = us;
         z.csize = cs;
+        if (z.method == 99 && (aesVersion == 1 || aesVersion == 2) && zipcrypt::AesSaltLen(aesStrength)) {
+            z.crypt = 2;
+            z.aesBits = aesStrength;
+            z.method = aesMethod;                // the real one, so the usual methods apply
+            z.crcKnown = aesVersion == 1;        // AE-2 stores no CRC; the authentication code does the checking
+        } else if ((z.flags & 1) && z.method != 99) {
+            z.crypt = 1;
+        }
+        if (z.csize == 0 && z.size == 0) {   // an empty file has nothing to decrypt, and its CRC is 0
+            z.crypt = 0;
+            z.crcKnown = true;
+        }
         if (!OnDisk(disks, start, lho, z.offset)) { err = kDamaged; return false; }
         z.isDir = (!z.name.empty() && (z.name.back() == L'/' || z.name.back() == L'\\')) ||
                   (DosAttrs(z) && (z.attrs & FILE_ATTRIBUTE_DIRECTORY) && z.size == 0);
@@ -893,8 +912,13 @@ bool OpenArchive(const std::wstring& path, bool write, Archive& arc, ZipIndex& i
     return ReadLocalHeaders(arc, idx, err);
 }
 
+// What an encrypted entry stores around its data: a header, and for AES a trailer.
+size_t EncryptionHeader(const ZipEntry& e) { return e.crypt == 2 ? zipcrypt::AesHeaderLen(e.aesBits) : zipcrypt::kZipCryptoHeader; }
+size_t EncryptionTrailer(const ZipEntry& e) { return e.crypt == 2 ? zipcrypt::kAesMac : 0; }
+
 const wchar_t* MethodProblem(const ZipEntry& e) {
-    if (e.flags & 1) return L"password protected";
+    if (e.flags & 0x2040) return L"PKWARE strong encryption, which ZeroZip doesn't support";   // bits 6 and 13
+    if (e.crypt && e.csize < EncryptionHeader(e) + EncryptionTrailer(e)) return L"damaged encryption data";
     switch (e.method) {
         case 0: case 8: case 93: return nullptr;
         case 9: return L"Deflate64 compression";
@@ -902,7 +926,7 @@ const wchar_t* MethodProblem(const ZipEntry& e) {
         case 14: return L"LZMA compression";
         case 95: return L"XZ compression";
         case 98: return L"PPMd compression";
-        case 99: return L"AES encrypted";
+        case 99: return L"damaged AES encryption data";
         case 0xFFFE: return L"a link, which ZeroZip doesn't extract";
         default: return L"unknown compression";
     }
@@ -1013,6 +1037,35 @@ std::vector<std::wstring> KeepPaths(const Archive& arc) {
     return keep;
 }
 
+// ---- passwords on a zip ---------------------------------------------------------
+
+constexpr uint64_t kTestMax = 256ull << 20;   // the biggest entry worth decrypting just to test a password
+
+// Whether a run will have to decrypt `e`: it is still in the zip and will be extracted.
+bool NeedsPassword(const ZipEntry& e, uint64_t zipSize) {
+    return e.crypt && !e.isDir && !e.path.empty() && e.offset < zipSize && !MethodProblem(e);
+}
+
+bool AnyEncrypted(const ZipIndex& idx, uint64_t zipSize) {
+    for (auto& e : idx.entries)
+        if (NeedsPassword(e, zipSize)) return true;
+    return false;
+}
+
+// The cheapest encrypted entry to decrypt in full as a test of the password: small, and with
+// something in it to check. Null if there is none, so a password can only be trusted so far.
+const ZipEntry* PickTest(const ZipIndex& idx, uint64_t zipSize) {
+    const ZipEntry* best = nullptr;
+    auto cost = [](const ZipEntry& e) { return std::max(e.csize, e.size); };
+    for (auto& e : idx.entries) {
+        if (!NeedsPassword(e, zipSize) || (e.size == 0 && e.crypt != 2) || cost(e) > kTestMax) continue;   // ZipCrypto's CRC of nothing says nothing
+        if (!best || cost(e) < cost(*best)) best = &e;
+    }
+    return best;
+}
+
+bool TestZipPassword(Archive& arc, ZipIndex& idx, const std::wstring& dest, zipcrypt::Password& pw, Analysis& a, std::wstring& err);
+
 // ---- RAR names ----------------------------------------------------------------
 
 // The volumes of a RAR set by name: Game.part1.rar, Game.part2.rar, ... (any width),
@@ -1086,7 +1139,8 @@ void RarNamesFrom(const std::wstring& path, RarNames& n) {
     }
 }
 // The rest of the RAR side is further down.
-bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring& destIn, Analysis& a, std::wstring& err);
+bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring& destIn, Analysis& a, std::wstring& err,
+                const std::wstring& password);
 
 }  // namespace
 
@@ -1104,14 +1158,14 @@ std::wstring ArchiveName(const std::wstring& path) {
     return kind == SetKind::Spanned ? leaf + L".zip" : leaf;
 }
 
-bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a, std::wstring& err) {
+bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a, std::wstring& err,
+             const std::wstring& password) {
     a = Analysis();
     RarNames rar;
-    if (RarNamesOf(FullPath(zipIn), rar)) return AnalyzeRar(FullPath(zipIn), rar, destIn, a, err);
+    if (RarNamesOf(FullPath(zipIn), rar)) return AnalyzeRar(FullPath(zipIn), rar, destIn, a, err, password);
     Archive arc;
     ZipIndex idx;
     if (!OpenArchive(FullPath(zipIn), false, arc, idx, a.resuming, err)) return false;
-    arc.Close();
     a.zip = arc.First();
     a.name = ArchiveName(a.zip);
     a.parts = arc.parts.size();
@@ -1135,12 +1189,22 @@ bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a,
     }
     MapPaths(idx, a.dest, KeepPaths(arc), {a.problems, a.problemCount}, a.singleRoot);
 
+    a.encrypted = AnyEncrypted(idx, a.zipBytes);
+    if (a.encrypted) {
+        zipcrypt::Password pw(password);
+        if (!pw.Empty() && !TestZipPassword(arc, idx, a.dest, pw, a, err)) return false;
+    }
+    arc.Close();
+
     a.volume = VolumeOf(ExistingAncestor(a.dest));
     a.sameVolume = SameVolume(a.zip, a.dest);
     VolumeInfo vol = InfoOf(a.dest);
     a.sparse = a.sameVolume && vol.sparse;
     a.freeBytes = FreeOn(a.dest);
     a.margin = kMargin;
+    // A ZipCrypto file can't be freed as it is read unless a whole file has been decrypted and
+    // checked first (see Run), and there has to be a small enough one for that.
+    bool zipCryptoTestable = PickTest(idx, a.zipBytes) != nullptr;
     uint64_t lostAt = UINT64_MAX, forced = PunchOverride();
     if (a.resuming) ReadLostMarker(a.zip, lostAt);
     auto onDisk = [&](uint64_t n) { return (n + vol.cluster - 1) / vol.cluster * vol.cluster; };
@@ -1164,7 +1228,8 @@ bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a,
             a.unpacked += e.size;
             uint64_t have = 0;
             bool exists = SizeOnDisk(e.path, have);
-            if (exists && have == e.size) {
+            // With no CRC to check a file against, only one whose zip data is already gone is trusted.
+            if (exists && have == e.size && (e.crcKnown || gone)) {
                 a.present++;
             } else if (e.offset == lostAt) {
                 a.lost = e.name;
@@ -1173,7 +1238,7 @@ bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a,
             } else {
                 if (exists) f += int64_t(onDisk(have));   // the wrong-size copy is deleted first
                 int64_t need = int64_t(onDisk(e.size));
-                if (a.sparse && (f - need < int64_t(kMargin) || e.size >= forced)) {
+                if (a.sparse && !(e.crypt == 1 && !zipCryptoTestable) && (f - need < int64_t(kMargin) || e.size >= forced)) {
                     credit = int64_t(e.csize > kWindow ? e.csize - kWindow : 0);
                     a.punchFiles++;
                     if (a.punchNames.size() < 3) a.punchNames.push_back(e.name);
@@ -1245,6 +1310,9 @@ struct Job {
     Progress prog;
     Extractor::ProgressFn onProgress;
     std::function<bool()> keepGoing;
+    zipcrypt::Password* pw = nullptr;  // for an encrypted zip
+    bool checkFailed = false;          // the last failed entry failed a check, not a read or write
+    bool tested = false;               // an encrypted entry has already passed its full check in this run
 
     Job(Archive* a, std::wstring markerBase, std::wstring d) : zipArc(a), zipPath(std::move(markerBase)), dest(std::move(d)) {}
     ~Job() { if (zstd) ZSTD_freeDCtx(zstd); }
@@ -1260,11 +1328,14 @@ struct Job {
 
     enum class Check { Ok, Missing, Bad, Stopped };
 
-    // Whether `path` already holds this entry, by size and CRC.
-    Check Matches(const std::wstring& path, const ZipEntry& e) {
+    // Whether `path` already holds this entry, by size and CRC. An entry with no CRC (WinZip's
+    // AE-2) is only trusted by size if `sizeOnly`: that is for one whose data was cut from the
+    // zip, which only happens after it was checked.
+    Check Matches(const std::wstring& path, const ZipEntry& e, bool sizeOnly = false) {
         uint64_t have = 0;
         if (!SizeOnDisk(path, have)) return Check::Missing;
         if (have != e.size) return Check::Bad;
+        if (!e.crcKnown) return sizeOnly ? Check::Ok : Check::Bad;
         Handle h(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                              FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
         if (!h) return Check::Bad;
@@ -1290,12 +1361,70 @@ struct Job {
                L" after part of its zip data had already been freed. Open the zip again to carry on with the other files.";
     }
 
+    enum class Pw { Ok, Wrong, Error };
+
+    // Reads an encrypted entry's encryption header, and for AES its trailer, and starts the
+    // cipher. This is done before any of the entry's zip data is freed. `pos` and `left` are
+    // narrowed to the encrypted data itself. Wrong means the password isn't the entry's.
+    Pw OpenCipher(const ZipEntry& e, zipcrypt::Cipher& cipher, uint64_t& pos, uint64_t& left, uint8_t* mac, std::wstring& err) {
+        if (!pw || pw->Empty()) { err = L"This zip is password protected."; return Pw::Error; }
+        size_t head = EncryptionHeader(e), tail = EncryptionTrailer(e);
+        uint8_t hdr[32];
+        if (e.csize < head + tail || e.data + e.csize > zipArc->size) { err = L"The zip is damaged near \"" + e.name + L"\"."; return Pw::Error; }
+        if (!zipArc->Read(e.data, hdr, head) || (tail && !zipArc->Read(e.data + e.csize - tail, mac, tail))) {
+            err = L"Couldn't read the zip: " + ErrText(GetLastError());
+            return Pw::Error;
+        }
+        // With a data descriptor the CRC isn't known when the header is written, so the time stands in for it.
+        uint8_t check = (e.flags & 8) ? uint8_t(e.dosTime >> 8) : uint8_t(e.crc >> 24);
+        zipcrypt::Open r = e.crypt == 2 ? cipher.OpenAes(*pw, e.aesBits, hdr) : cipher.OpenZipCrypto(*pw, hdr, check);
+        if (r == zipcrypt::Open::Failed) { err = L"Windows couldn't set up the decryption for \"" + e.name + L"\"."; return Pw::Error; }
+        if (r == zipcrypt::Open::Wrong) {
+            err = L"\"" + e.name + L"\": the password is wrong. Nothing was removed for this file.";
+            return Pw::Wrong;
+        }
+        pos += head;
+        left -= head + tail;
+        return Pw::Ok;
+    }
+
+    // Checks the password against the encryption header of every encrypted entry still in the zip,
+    // which takes a few bytes per entry. This is the check made before anything is changed.
+    Pw CheckHeaders(const ZipIndex& idx, std::wstring& err) {
+        for (auto& e : idx.entries) {
+            if (!NeedsPassword(e, zipArc->size)) continue;
+            zipcrypt::Cipher cipher;
+            uint64_t pos = e.data, left = e.csize;
+            uint8_t mac[zipcrypt::kAesMac];
+            Pw r = OpenCipher(e, cipher, pos, left, mac, err);
+            if (r != Pw::Ok) return r;
+        }
+        return Pw::Ok;
+    }
+
     // Decompresses one entry into `<path>.zzpart`, checks it, then moves it into place.
     // With `punch`, the entry's zip data is freed as it is used, for files too big
     // for the free space.
-    bool Extract(const ZipEntry& e, bool punch, std::wstring& err) {
+    bool Extract(const ZipEntry& e, bool punch, std::wstring& err) { return Process(e, punch, false, err); }
+
+    // Decrypts and decompresses an entry to nowhere, to see whether its password and data check out.
+    bool TestEntry(const ZipEntry& e, std::wstring& err) { return Process(e, false, true, err); }
+
+    // The work of Extract and TestEntry: with `test` nothing is written or freed.
+    // On a failure, `checkFailed` says whether the data failed a check (a wrong password or a
+    // damaged zip) rather than something going wrong with reading or writing.
+    bool Process(const ZipEntry& e, bool punch, bool test, std::wstring& err) {
         Archive& arc = *zipArc;
+        checkFailed = false;
         if (e.data + e.csize > arc.size) { err = L"The zip is damaged near \"" + e.name + L"\"."; return false; }
+        uint64_t pos = e.data, left = e.csize;
+        zipcrypt::Cipher cipher;
+        uint8_t mac[zipcrypt::kAesMac] = {};
+        if (e.crypt) {
+            Pw r = OpenCipher(e, cipher, pos, left, mac, err);
+            checkFailed = r == Pw::Wrong;
+            if (r != Pw::Ok) return false;
+        }
         if (punch) {
             if (!arc.MakeSparse(e.data, e.data + e.csize)) {
                 err = L"Couldn't prepare the zip for freeing space partway through a file: " + ErrText(GetLastError());
@@ -1309,19 +1438,22 @@ struct Job {
         }
 
         std::wstring tmp = e.path + kTemp;
-        Handle file(CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
-        if (!file) { err = L"Couldn't create \"" + e.name + L"\": " + ErrText(GetLastError()); return false; }
-        if (!punch) {   // reserving the whole file up front would take the space punching is meant to free
-            FILE_ALLOCATION_INFO alloc{};
-            alloc.AllocationSize.QuadPart = LONGLONG(e.size);
-            SetFileInformationByHandle(file.h, FileAllocationInfo, &alloc, sizeof alloc);
+        Handle file;
+        if (!test) {
+            file.h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (!file) { err = L"Couldn't create \"" + e.name + L"\": " + ErrText(GetLastError()); return false; }
+            if (!punch) {   // reserving the whole file up front would take the space punching is meant to free
+                FILE_ALLOCATION_INFO alloc{};
+                alloc.AllocationSize.QuadPart = LONGLONG(e.size);
+                SetFileInformationByHandle(file.h, FileAllocationInfo, &alloc, sizeof alloc);
+            }
         }
 
-        uint64_t pos = e.data, left = e.csize, written = 0;
-        uint64_t punchFrom = (pos + punchUnit - 1) / punchUnit * punchUnit, punched = 0;
+        uint64_t written = 0;
+        uint64_t punchFrom = (e.data + punchUnit - 1) / punchUnit * punchUnit, punched = 0;
         uint32_t crc = 0;
-        bool ok = true, stopped = false;
+        bool ok = true, stopped = false, io = false;
         std::wstring why;
         prog.punching = punch;
         // In punch mode a stop waits for the end of the file: its freed data can't be restored.
@@ -1331,8 +1463,10 @@ struct Job {
             if (written + n > e.size) { why = L"it holds more data than the zip says"; return false; }
             crc = Crc32(crc, p, n);
             written += n;
+            if (test) return true;
             if (!WriteAll(file.h, p, n)) {
                 DWORD code = GetLastError();
+                io = true;
                 why = code == ERROR_DISK_FULL ? L"the drive is full" : L"couldn't write it: " + ErrText(code);
                 return false;
             }
@@ -1344,6 +1478,7 @@ struct Job {
             uint64_t to = pos / punchUnit * punchUnit;
             if (!punch || to < punchFrom + kWindow) return true;
             if (!FlushFileBuffers(file.h) || !arc.Punch(punchFrom, to)) {
+                io = true;
                 why = L"couldn't free its zip data: " + ErrText(GetLastError());
                 return false;
             }
@@ -1352,10 +1487,16 @@ struct Job {
             prog.zipBytes = arc.size - punched;
             return true;
         };
+        // The next piece of the entry's data, decrypted if it needs to be.
         auto readChunk = [&](size_t& n) {
             if (!release()) return false;
             n = size_t(std::min<uint64_t>(left, kChunk));
-            if (n && !arc.Read(pos, in.data(), n)) { why = L"couldn't read the zip: " + ErrText(GetLastError()); return false; }
+            if (n && !arc.Read(pos, in.data(), n)) {
+                io = true;
+                why = L"couldn't read the zip: " + ErrText(GetLastError());
+                return false;
+            }
+            if (n && e.crypt) cipher.Decrypt(in.data(), n);
             pos += n;
             left -= n;
             return true;
@@ -1413,13 +1554,23 @@ struct Job {
                 more = ok && ob.pos == kChunk;
             }
         }
+        // AES's authentication code covers all of the data, even any the decompressor left unread.
+        while (ok && !stopped && e.crypt == 2 && left) {
+            size_t n;
+            ok = readChunk(n);
+        }
         prog.punching = false;
 
-        if (stopped || !ok || written != e.size || crc != e.crc) {
+        bool macBad = ok && !stopped && e.crypt == 2 && !cipher.Finish(mac);
+        if (stopped || !ok || written != e.size || (e.crcKnown && crc != e.crc) || macBad) {
             file.Close();
-            DeleteFileW(tmp.c_str());
+            if (!test) DeleteFileW(tmp.c_str());
             if (stopped) return false;
-            if (why.empty()) why = L"it failed its CRC check, so the zip may be damaged";
+            if (e.crypt && !io) why.clear();   // whatever failed, a wrong password is the likeliest cause
+            checkFailed = !io;
+            if (why.empty())
+                why = e.crypt ? L"it failed its check: the password may be wrong, or the zip is damaged"
+                              : L"it failed its CRC check, so the zip may be damaged";
             if (punched) {
                 err = Lost(e, why + L",");
             } else {
@@ -1429,6 +1580,7 @@ struct Job {
             }
             return false;
         }
+        if (test) return true;
         if (!FlushFileBuffers(file.h)) {
             err = (punched ? Lost(e, L"it couldn't be saved,") : L"Couldn't save \"" + e.name + L"\": ") + ErrText(GetLastError());
             return false;
@@ -1460,6 +1612,28 @@ struct Job {
     }
 };
 
+// Whether `pw` opens the zip's encrypted entries, for Analyze: every entry's verifier first, then one
+// whole entry decrypted and checked. The zip isn't changed.
+bool TestZipPassword(Archive& arc, ZipIndex& idx, const std::wstring& dest, zipcrypt::Password& pw, Analysis& a, std::wstring& err) {
+    Job j(&arc, arc.First(), dest);
+    j.pw = &pw;
+    j.keepGoing = [] { return true; };
+    j.onProgress = [](const Progress&) {};
+    Job::Pw r = j.CheckHeaders(idx, err);
+    if (r == Job::Pw::Error) return false;
+    if (r == Job::Pw::Ok) {
+        if (const ZipEntry* t = PickTest(idx, arc.size)) {
+            if (!j.TestEntry(*t, err)) {
+                if (!j.checkFailed) return false;
+                r = Job::Pw::Wrong;
+            }
+        }
+    }
+    a.badPassword = r == Job::Pw::Wrong;
+    a.passwordOk = r == Job::Pw::Ok;
+    return true;
+}
+
 // ---- RAR ----------------------------------------------------------------------
 //
 // RAR archives are read with the UnRAR source in third_party/unrar, whose license
@@ -1484,10 +1658,36 @@ struct Job {
 // the next file wouldn't fit otherwise, and once one is gone a stop is ignored.
 
 struct RarCallbacks {
-    std::wstring missing;          // a volume UnRAR asked for that isn't there
-    bool password = false, bigDict = false;
+    std::wstring missing;                // a volume UnRAR asked for that isn't there
+    const std::wstring* pw = nullptr;    // the password to give when UnRAR asks, if there is one
+    int asked = 0;                       // how many times UnRAR has asked for it
+    bool password = false;               // UnRAR wanted a password and there was none to give
+    bool wrong = false;                  // it asked again after being given one: it didn't work
+    bool bigDict = false;
+    bool encrypted = false;              // the file being read is encrypted
+    int openCode = 0;                    // what opening the archive said
     std::function<bool(const uint8_t*, size_t)> data;
+
+    bool HavePassword() const { return pw && !pw->empty(); }
 };
+
+// UnRAR asks for the password when it first needs it, and keeps it. An RAR5 password that doesn't
+// match is refused by UnRAR itself; asking a second time means it didn't work, so there's no
+// point offering it again.
+int OfferPassword(RarCallbacks& c, wchar_t* buf, size_t room) {
+    if (!c.HavePassword()) { c.password = true; return -1; }
+    if (c.asked++) { c.wrong = true; return -1; }
+    wcsncpy_s(buf, room, c.pw->c_str(), _TRUNCATE);
+    return 1;
+}
+
+int OfferPasswordA(RarCallbacks& c, char* buf, size_t room) {
+    if (!c.HavePassword()) { c.password = true; return -1; }
+    if (c.asked++) { c.wrong = true; return -1; }
+    int n = WideCharToMultiByte(CP_ACP, 0, c.pw->c_str(), int(c.pw->size()), buf, int(room) - 1, nullptr, nullptr);
+    buf[std::max(n, 0)] = 0;
+    return 1;
+}
 
 int CALLBACK OnRar(UINT msg, LPARAM user, LPARAM p1, LPARAM p2) {
     auto* c = reinterpret_cast<RarCallbacks*>(user);
@@ -1500,8 +1700,8 @@ int CALLBACK OnRar(UINT msg, LPARAM user, LPARAM p1, LPARAM p2) {
             return 1;
         case UCM_CHANGEVOLUME: return p2 == RAR_VOL_ASK ? -1 : 1;
         case UCM_PROCESSDATA: return c->data && c->data(reinterpret_cast<const uint8_t*>(p1), size_t(p2)) ? 1 : -1;
-        case UCM_NEEDPASSWORD:
-        case UCM_NEEDPASSWORDW: c->password = true; return -1;
+        case UCM_NEEDPASSWORD: return OfferPasswordA(*c, reinterpret_cast<char*>(p1), size_t(p2));
+        case UCM_NEEDPASSWORDW: return OfferPassword(*c, reinterpret_cast<wchar_t*>(p1), size_t(p2));
         case UCM_LARGEDICT: c->bigDict = true; return 0;   // a dictionary over 4 GB of memory: no
     }
     return 0;
@@ -1509,12 +1709,14 @@ int CALLBACK OnRar(UINT msg, LPARAM user, LPARAM p1, LPARAM p2) {
 
 std::wstring RarError(int code, const RarCallbacks& c) {
     if (!c.missing.empty()) return L"\"" + Leaf(c.missing) + L"\" is missing. Put all of the RAR's parts in the same folder.";
-    if (c.password || code == ERAR_MISSING_PASSWORD || code == ERAR_BAD_PASSWORD)
-        return L"This RAR is password protected, which ZeroZip doesn't support yet.";
+    if (c.wrong || code == ERAR_BAD_PASSWORD || (c.HavePassword() && code == ERAR_MISSING_PASSWORD)) return L"The password is wrong.";
+    if (c.password || code == ERAR_MISSING_PASSWORD) return L"This RAR is password protected.";
     if (c.bigDict || code == ERAR_LARGE_DICT) return L"This RAR needs more than 4 GB of memory to extract, which ZeroZip doesn't allow.";
     switch (code) {
         case ERAR_NO_MEMORY: return L"Out of memory.";
-        case ERAR_BAD_DATA: return L"The RAR is damaged: its data failed its check.";
+        case ERAR_BAD_DATA:
+            return c.encrypted ? L"The RAR failed its check: the password may be wrong, or the RAR is damaged."
+                               : L"The RAR is damaged: its data failed its check.";
         case ERAR_BAD_ARCHIVE:
         case ERAR_UNKNOWN_FORMAT: return L"This RAR is damaged, or not a RAR file.";
         case ERAR_EOPEN: return L"Couldn't open the RAR. If WinRAR or another app has it open, close it and try again.";
@@ -1533,7 +1735,8 @@ HANDLE OpenRar(const std::wstring& volume, unsigned mode, RarCallbacks& c, unsig
     HANDLE h = RAROpenArchiveEx(&d);
     if (!h || d.OpenResult) {
         if (h) RARCloseArchive(h);
-        err = RarError(int(d.OpenResult), c);
+        c.openCode = int(d.OpenResult);
+        err = RarError(c.openCode, c);
         return nullptr;
     }
     flags = d.Flags;
@@ -1551,6 +1754,8 @@ struct RarState {
     size_t from = 0;               // the first volume still there
     size_t skip = 0;
     bool solid = false, resuming = false;
+    bool needPw = false;           // listing failed because the names are encrypted and the password is missing or wrong
+    bool encHeaders = false;       // the file names are encrypted
     std::wstring dest;             // from the sidecar
     ZipIndex idx;
 
@@ -1657,11 +1862,21 @@ size_t VolumeIndex(const std::vector<std::wstring>& names, const wchar_t* arcNam
 
 // Reads every file's header from the first volume still there, noting the volume each
 // file starts in. On a fresh run it also finds which volumes really are part of the set.
-bool ListRar(const RarNames& n, RarState& st, std::wstring& err) {
+bool PasswordFailure(int code, const RarCallbacks& c) {
+    return c.password || c.wrong || code == ERAR_MISSING_PASSWORD || code == ERAR_BAD_PASSWORD;
+}
+
+bool ListRar(const RarNames& n, RarState& st, const std::wstring& password, std::wstring& err) {
     RarCallbacks c;
+    c.pw = &password;
     unsigned flags = 0;
     HANDLE h = OpenRar(n.Volume(st.from), RAR_OM_LIST_INCSPLIT, c, flags, err);
-    if (!h) return false;
+    if (!h) {
+        st.needPw = PasswordFailure(c.openCode, c);
+        return false;
+    }
+    st.encHeaders = (flags & ROADF_ENCHEADERS) != 0;
+    c.encrypted = st.encHeaders;   // a failed check while reading encrypted names is most likely the password
     if (!st.resuming) {
         st.solid = (flags & ROADF_SOLID) != 0;
         if (!(flags & ROADF_VOLUME)) {
@@ -1693,9 +1908,11 @@ bool ListRar(const RarNames& n, RarState& st, std::wstring& err) {
         lastVol = std::max(lastVol, vol);
         // A file split over volumes has its checksum in its last piece.
         bool last = !(hd.Flags & RHDF_SPLITAFTER);
+        // An encrypted file's checksum is keyed with the password, so it isn't a plain CRC-32.
+        bool locked = (hd.Flags & RHDF_ENCRYPTED) != 0;
         if ((hd.Flags & RHDF_SPLITBEFORE) && last && order) {
             found.back().crc = hd.FileCRC;
-            found.back().crcKnown = hd.HashType == RAR_HASH_CRC32;
+            found.back().crcKnown = hd.HashType == RAR_HASH_CRC32 && !locked;
         }
         if (!(hd.Flags & RHDF_SPLITBEFORE)) {   // the rest of a file is only more of its data
             ZipEntry e;
@@ -1704,13 +1921,13 @@ bool ListRar(const RarNames& n, RarState& st, std::wstring& err) {
             e.size = uint64_t(hd.UnpSizeHigh) << 32 | hd.UnpSize;
             e.csize = uint64_t(hd.PackSizeHigh) << 32 | hd.PackSize;
             e.crc = hd.FileCRC;
-            e.crcKnown = last && hd.HashType == RAR_HASH_CRC32;
+            e.crcKnown = last && hd.HashType == RAR_HASH_CRC32 && !locked;
             e.attrs = hd.FileAttr;
             e.madeBy = hd.HostOS == 2 ? 10 << 8 : 3 << 8;   // Windows attributes, or Unix ones
             e.dosTime = uint16_t(hd.FileTime);
             e.dosDate = uint16_t(hd.FileTime >> 16);
             e.isDir = (hd.Flags & RHDF_DIRECTORY) != 0;
-            e.flags = (hd.Flags & RHDF_ENCRYPTED) ? 1 : 0;
+            e.flags = locked ? 1 : 0;
             if (hd.RedirType) e.method = 0xFFFE;
             e.vol = uint32_t(vol);
             found.push_back(std::move(e));
@@ -1719,6 +1936,7 @@ bool ListRar(const RarNames& n, RarState& st, std::wstring& err) {
     }
     RARCloseArchive(h);
     if (r != ERAR_END_ARCHIVE) {
+        st.needPw = PasswordFailure(r, c) || (st.encHeaders && r == ERAR_BAD_DATA);
         err = RarError(r, c);
         return false;
     }
@@ -1749,7 +1967,7 @@ bool ListRar(const RarNames& n, RarState& st, std::wstring& err) {
 
 // Finds the set's volumes and its files: from the sidecar when resuming, otherwise
 // by name from the first volume.
-bool LoadRar(const RarNames& n, RarState& st, std::wstring& err) {
+bool LoadRar(const RarNames& n, RarState& st, const std::wstring& password, std::wstring& err) {
     Sidecar s = ReadRarSidecar(n, st, err);
     if (s == Sidecar::Bad) return false;
     st.resuming = s == Sidecar::Ok;
@@ -1766,7 +1984,7 @@ bool LoadRar(const RarNames& n, RarState& st, std::wstring& err) {
             return false;
         }
     }
-    if (!ListRar(n, st, err)) return false;
+    if (!ListRar(n, st, password, err)) return false;
     if (st.resuming && st.solid && st.from > 0) {
         err = L"This solid RAR was stopped partway, and its first parts are already gone. A solid RAR can only be read from its "
               L"start, so it can't be resumed.";
@@ -1781,12 +1999,87 @@ std::vector<std::wstring> RarKeep(const RarNames& n, const RarState& st) {
     return keep;
 }
 
-bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring& destIn, Analysis& a, std::wstring& err) {
+// Whether any file still to be extracted is encrypted.
+bool RarNeedsPassword(const RarState& st) {
+    if (st.encHeaders) return true;
+    for (size_t i = st.skip; i < st.idx.entries.size(); i++) {
+        const ZipEntry& e = st.idx.entries[i];
+        if (!e.isDir && !e.path.empty() && (e.flags & 1)) return true;
+    }
+    return false;
+}
+
+enum class RarPw { Ok, Wrong, Error };
+
+// Tries the password on the first encrypted file that has something in it, by decrypting its first
+// block and stopping there. A RAR5 password that's wrong fails before any data comes out; RAR4 has no
+// such check, so for it, getting data only means the password was accepted. That's enough, because a
+// volume is only deleted after the files in it have been written and checked. In a solid RAR only
+// the first file can be reached without decoding the ones before it, so if that one isn't encrypted
+// nothing is tested. The caller holds g_unrar.
+RarPw TestRarPassword(const RarNames& n, const RarState& st, const std::wstring& password, std::wstring& err) {
+    RarCallbacks c;
+    c.pw = &password;
+    unsigned flags = 0;
+    HANDLE h = OpenRar(n.Volume(st.from), RAR_OM_EXTRACT, c, flags, err);
+    if (!h) return PasswordFailure(c.openCode, c) ? RarPw::Wrong : RarPw::Error;
+    c.encrypted = st.encHeaders;
+    bool sawData = false;
+    c.data = [&](const uint8_t*, size_t) { sawData = true; return false; };   // the first block is all that's wanted
+    std::vector<wchar_t> name(32768), arc(32768);
+    RarPw result = RarPw::Ok;
+    for (;;) {
+        RARHeaderDataEx hd{};
+        hd.FileNameEx = name.data();
+        hd.FileNameExSize = unsigned(name.size());
+        hd.ArcNameEx = arc.data();
+        hd.ArcNameExSize = unsigned(arc.size());
+        int rc = RARReadHeaderEx(h, &hd);
+        if (rc == ERAR_END_ARCHIVE) break;
+        if (rc) {
+            err = RarError(rc, c);
+            result = PasswordFailure(rc, c) ? RarPw::Wrong : RarPw::Error;
+            break;
+        }
+        bool restOfFile = (hd.Flags & RHDF_SPLITBEFORE) != 0, dir = (hd.Flags & RHDF_DIRECTORY) != 0;
+        bool locked = (hd.Flags & RHDF_ENCRYPTED) != 0, empty = hd.UnpSize == 0 && hd.UnpSizeHigh == 0;
+        if (!restOfFile && !dir && locked && !empty) {
+            c.encrypted = true;
+            rc = RARProcessFileW(h, RAR_TEST, nullptr, nullptr);
+            // A solid RAR decodes a file even when its password check failed, so data can come out
+            // first; the failure is still reported.
+            if (PasswordFailure(rc, c) || (!sawData && rc)) {
+                err = RarError(rc, c);
+                result = PasswordFailure(rc, c) || rc == ERAR_BAD_DATA ? RarPw::Wrong : RarPw::Error;
+            }
+            break;
+        }
+        if (st.solid && !restOfFile && !dir) break;
+        if ((rc = RARProcessFile(h, RAR_SKIP, nullptr, nullptr)) != 0) {
+            err = RarError(rc, c);
+            result = PasswordFailure(rc, c) ? RarPw::Wrong : RarPw::Error;
+            break;
+        }
+    }
+    RARCloseArchive(h);
+    return result;
+}
+
+bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring& destIn, Analysis& a, std::wstring& err,
+                const std::wstring& password) {
     (void)path;
     RarState st;
     {
         std::lock_guard<std::mutex> lock(g_unrar);
-        if (!LoadRar(n, st, err)) return false;
+        if (!LoadRar(n, st, password, err)) {
+            if (st.needPw) {   // the names are encrypted: nothing can be listed without the password
+                a.encrypted = true;
+                a.name = n.Name();
+                a.badPassword = !password.empty();
+                err = password.empty() ? L"This RAR is password protected." : L"The password is wrong.";
+            }
+            return false;
+        }
     }
     a.rar = true;
     a.solid = st.solid;
@@ -1810,6 +2103,15 @@ bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring&
         a.dest = a.singleRoot ? dir : FullPath(dir + L"\\" + stem);
     }
     MapPaths(st.idx, a.dest, RarKeep(n, st), {a.problems, a.problemCount}, a.singleRoot);
+
+    a.encrypted = RarNeedsPassword(st);
+    if (a.encrypted && !password.empty()) {
+        std::lock_guard<std::mutex> lock(g_unrar);
+        RarPw t = TestRarPassword(n, st, password, err);
+        if (t == RarPw::Error) return false;
+        a.badPassword = t == RarPw::Wrong;
+        a.passwordOk = t == RarPw::Ok;
+    }
 
     a.volume = VolumeOf(ExistingAncestor(a.dest));
     a.sameVolume = SameVolume(a.zip, a.dest);
@@ -1839,7 +2141,7 @@ bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring&
         a.unpacked += e.size;
         uint64_t have = 0;
         bool exists = SizeOnDisk(e.path, have);
-        if (exists && have == e.size) {
+        if (exists && have == e.size && e.crcKnown) {   // with no CRC to check it by, a file is extracted again
             a.present++;
         } else {
             if (exists) f += int64_t(onDisk(have));
@@ -1865,11 +2167,11 @@ bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring&
 }
 
 bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const std::wstring& destIn,
-            Extractor::ProgressFn onProgress, Extractor::LogFn onFile, std::wstring& err) {
+            Extractor::ProgressFn onProgress, Extractor::LogFn onFile, std::wstring& err, const std::wstring& password) {
     (void)path;
     std::lock_guard<std::mutex> lock(g_unrar);
     RarState st;
-    if (!LoadRar(n, st, err)) return false;
+    if (!LoadRar(n, st, password, err)) return false;
     std::wstring dest = FullPath(destIn);
     std::vector<Problem> bad;
     size_t badCount = 0;
@@ -1878,6 +2180,13 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
     if (badCount) {
         err = L"\"" + bad[0].name + L"\" can't be extracted: " + bad[0].reason + L".";
         return false;
+    }
+    // Before anything is created or removed, make sure the password is there and at least accepted.
+    if (RarNeedsPassword(st)) {
+        if (password.empty()) { err = L"This RAR is password protected."; return false; }
+        RarPw t = TestRarPassword(n, st, password, err);
+        if (t == RarPw::Wrong) err = L"The password is wrong.";
+        if (t != RarPw::Ok) return false;
     }
     if (ExistingAncestor(dest) != dest && !MakeDirs(Extended(dest))) {
         err = L"Couldn't create the destination folder: " + ErrText(GetLastError());
@@ -1900,6 +2209,8 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
     r.onProgress(r.prog);
 
     RarCallbacks c;
+    c.pw = &password;
+    c.encrypted = st.encHeaders;
     unsigned flags = 0;
     HANDLE h = OpenRar(n.Volume(st.from), RAR_OM_EXTRACT, c, flags, err);
     if (!h) return false;
@@ -1947,6 +2258,7 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
             return false;
         }
         const ZipEntry& e = st.idx.entries[k++];
+        c.encrypted = st.encHeaders || (e.flags & 1);
         size_t vol = VolumeIndex(names, arc.data(), err);
         if (vol == names.size()) return false;
         if (!alive()) return false;   // a stop asked for before any volume goes is still a clean stop
@@ -2022,7 +2334,10 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
                 DeleteFileW(tmp.c_str());
                 r.prog.bytesDone = before;
                 if (stopped) return false;
-                if (why.empty()) why = rc == ERAR_BAD_DATA ? L"it failed its check, so the RAR may be damaged" : RarError(rc, c);
+                if (why.empty() && rc == ERAR_BAD_DATA)
+                    why = (e.flags & 1) ? L"it failed its check: the password may be wrong, or the RAR is damaged"
+                                        : L"it failed its check, so the RAR may be damaged";
+                if (why.empty()) why = RarError(rc, c);
                 err = L"\"" + e.name + L"\": " + why + L". Nothing was removed for this file.";
                 return false;
             }
@@ -2051,11 +2366,13 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
 }  // namespace
 
 bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, ProgressFn onProgress, LogFn onFile,
-                    std::wstring& err) {
+                    std::wstring& err, const std::wstring& password) {
     err.clear();
     RarNames rar;
-    if (RarNamesOf(FullPath(zipIn), rar)) return RunRar(*this, rar, FullPath(zipIn), destIn, std::move(onProgress), std::move(onFile), err);
+    if (RarNamesOf(FullPath(zipIn), rar))
+        return RunRar(*this, rar, FullPath(zipIn), destIn, std::move(onProgress), std::move(onFile), err, password);
     std::wstring dest = FullPath(destIn);
+    zipcrypt::Password pw(password);
     Archive arc;
     ZipIndex idx;
     bool resuming = false;
@@ -2069,12 +2386,21 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
         err = L"\"" + bad[0].name + L"\" can't be extracted: " + bad[0].reason + L".";
         return false;
     }
+    Job r(&arc, zip, dest);
+    r.pw = &pw;
+    r.keepGoing = [this] { return WaitIfPaused(); };
+    // The password is checked against every encrypted entry before anything is created or removed.
+    if (AnyEncrypted(idx, arc.size)) {
+        if (pw.Empty()) { err = L"This zip is password protected."; return false; }
+        Job::Pw ok = r.CheckHeaders(idx, err);
+        if (ok == Job::Pw::Wrong) err = L"The password is wrong.";
+        if (ok != Job::Pw::Ok) return false;
+    }
     if (ExistingAncestor(dest) != dest && !MakeDirs(Extended(dest))) {
         err = L"Couldn't create the destination folder: " + ErrText(GetLastError());
         return false;
     }
 
-    Job r(&arc, zip, dest);
     if (resuming) {
         ReadLostMarker(zip, r.markerAt);
     } else {
@@ -2086,7 +2412,6 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
     bool sparse = SameVolume(zip, dest) && zipVol.sparse;
     uint64_t forced = PunchOverride();
     r.onProgress = std::move(onProgress);
-    r.keepGoing = [this] { return WaitIfPaused(); };
     for (auto& e : idx.entries) {
         r.prog.total++;
         if (!e.isDir && !e.path.empty()) r.prog.bytesTotal += e.size;
@@ -2106,8 +2431,8 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
             std::wstring tmp = e.path + kTemp;
             bool gone = e.offset >= arc.size;
             bool lost = e.offset == r.markerAt;
-            auto st = r.Matches(e.path, e);
-            if (st != Job::Check::Ok && st != Job::Check::Stopped) {
+            auto st = r.Matches(e.path, e, gone);
+            if (st != Job::Check::Ok && st != Job::Check::Stopped && e.crcKnown) {
                 // A finished temp file whose rename didn't survive a crash is still good.
                 if (r.Matches(tmp, e) == Job::Check::Ok) {
                     if (!r.Place(e, tmp, err)) return false;
@@ -2132,11 +2457,26 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
                 uint64_t freeNow = FreeOn(dest);
                 bool fits = freeNow >= e.size + kMargin;
                 bool punch = sparse && (!fits || e.size >= forced);
+                if (punch && e.crypt && !r.tested) {
+                    // Punching frees data before the file's own check can pass, so first make sure the
+                    // password is right by decrypting a whole small entry. With none to try, ZipCrypto's
+                    // 1-byte check is too weak to free anything on; AES's 2 bytes and its code are enough.
+                    if (const ZipEntry* t = PickTest(idx, arc.size)) {
+                        if (!r.TestEntry(*t, err)) {
+                            if (r.checkFailed) err = L"The password is wrong.";
+                            return false;
+                        }
+                        r.tested = true;
+                    } else if (e.crypt == 1) {
+                        punch = false;
+                    }
+                }
                 if (!fits && (!punch || freeNow + e.csize < e.size + kMargin + kWindow)) {
                     err = L"Not enough free space for \"" + e.name + L"\". Free up a little space, then press Resume.";
                     return false;
                 }
                 if (!r.Extract(e, punch, err)) return false;
+                if (e.crypt) r.tested = true;   // its CRC or authentication code passed
                 onFile(e.name, e.size, FileResult::Written);
             }
         }

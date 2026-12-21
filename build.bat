@@ -40,8 +40,8 @@ if not exist build\unrar.lib (
 set CFLAGS=/nologo /utf-8 /std:c++17 /O2 /MT /W4 /EHsc /DUNICODE /D_UNICODE /DMINIZ_NO_STDIO /DMINIZ_NO_TIME /DMINIZ_NO_ARCHIVE_APIS /DMINIZ_NO_DEFLATE_APIS
 
 if "%1"=="test" (
-    cl %CFLAGS% /Fobuild\ src\engine.cpp tests\zztest.cpp build\deps.lib build\unrar.lib /Fe:build\zztest.exe ^
-       /link /SUBSYSTEM:CONSOLE user32.lib advapi32.lib shell32.lib ole32.lib || exit /b 1
+    cl %CFLAGS% /Fobuild\ src\engine.cpp src\zipcrypt.cpp tests\zztest.cpp build\deps.lib build\unrar.lib /Fe:build\zztest.exe ^
+       /link /SUBSYSTEM:CONSOLE user32.lib advapi32.lib shell32.lib ole32.lib bcrypt.lib || exit /b 1
     echo Built build\zztest.exe
     exit /b 0
 )
@@ -56,7 +56,7 @@ copy /y assets\package\* build\package >nul || exit /b 1
 "%WindowsSdkVerBinPath%x64\makeappx.exe" pack /d build\package /p build\ZeroZip.msix /nv /o >nul || exit /b 1
 
 rc /nologo /fo build\zerozip.res src\zerozip.rc || exit /b 1
-cl %CFLAGS% /Fobuild\ src\main.cpp src\gfx.cpp src\engine.cpp build\zerozip.res build\deps.lib build\unrar.lib /Fe:ZeroZip.exe ^
+cl %CFLAGS% /Fobuild\ src\main.cpp src\gfx.cpp src\engine.cpp src\zipcrypt.cpp build\zerozip.res build\deps.lib build\unrar.lib /Fe:ZeroZip.exe ^
    /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF user32.lib ole32.lib shell32.lib shlwapi.lib dwmapi.lib advapi32.lib ^
-   d2d1.lib dwrite.lib kernel32.lib || exit /b 1
+   d2d1.lib dwrite.lib kernel32.lib bcrypt.lib || exit /b 1
 echo Built ZeroZip.exe

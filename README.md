@@ -63,12 +63,15 @@ The trade-off is that the file's CRC can only be checked once its data is alread
 
 FAT32 and exFAT drives can't free part of a file, so there the biggest file has to fit whole.
 
+In an encrypted zip, ZeroZip first decrypts and checks one whole small file (up to 256 MB) with the password, so a wrong password can't cost a file. ZipCrypto's own password check is only one byte, so a ZipCrypto zip with no file small enough for that is never extracted in this mode.
+
 ## Safety
 
 - A file's data is only removed from the zip after the file has been written, CRC-checked and flushed to disk. Hole-punch mode, above, is the one exception, and it is shown before you start.
 - New files are written as `*.zzpart`, then renamed into place and the folder is flushed. A finished `.zzpart` left behind by a crash is recovered on the next run.
 - Stopping, closing the window, a crash or a power cut leave a resumable state. Open the zip again and ZeroZip picks up where it stopped, in the same folder.
 - The resume data is tied to the zip file itself. A new download that reuses the old name starts fresh instead of being cut using the old zip's layout.
+- A password is checked before anything is removed, and is never saved: not in the resume data, not in a log. Resuming asks for it again.
 - Before anything is touched, ZeroZip checks every entry and refuses the zip if any would fail partway:
   - unsupported compression or encryption;
   - unsafe paths such as `..`;
@@ -88,8 +91,9 @@ FAT32 and exFAT drives can't free part of a file, so there the biggest file has 
 | Sizes | ZIP64 (files and archives over 4 GB) |
 | Parts | split (`.zip.001`, …) and spanned (`.z01`, …, `.zip`) |
 | Names | UTF-8, legacy code-page names, Info-ZIP Unicode path extra |
-| Not supported | Deflate64, BZip2, LZMA, XZ, PPMd, encrypted zips, self-extractors |
-| RAR | RAR 4 and 5, in one file or in parts, solid or not; not password protected |
+| Passwords | zips with ZipCrypto (the traditional zip password) or WinZip AES (128, 192 and 256 bit); RARs with encrypted files or encrypted file names |
+| Not supported | Deflate64, BZip2, LZMA, XZ, PPMd, PKWARE strong encryption, self-extractors |
+| RAR | RAR 4 and 5, in one file or in parts, solid or not |
 
 ## RAR
 
@@ -99,7 +103,7 @@ RAR archives are read with the official UnRAR code, front to back, so their spac
 - **In one file**: it's only deleted at the end, so its files have to fit next to it. The plan shows whether they do.
 - **Solid** RARs can only be read from their start. ZeroZip keeps their volumes until the space is actually needed, so with room to spare a solid RAR stops and resumes like any other. When it has to delete one, it says so before starting, and from then on it can be paused but not stopped.
 
-Password-protected RARs and links inside a RAR aren't supported yet, and are refused before anything is touched. NTFS streams stored in a RAR aren't kept.
+A RAR with encrypted file names can't be listed without its password. Links inside a RAR aren't supported, and are refused before anything is touched. NTFS streams stored in a RAR aren't kept.
 
 ## Requirements
 
@@ -132,6 +136,7 @@ Test switches, read from the environment:
 | Variable | Effect |
 |---|---|
 | `ZEROZIP_TEST_PUNCH_OVER=<bytes>` | Files at least this big use hole-punch mode, so it can be tested on a drive with plenty of space. |
+| `ZEROZIP_TEST_PASSWORD=<text>` | The password `zztest` gives to `plan` and `run`. |
 
 `tests/make_e2e_zip.py` builds a game-like zip, about 2.4 GB with `--big`, for trying the app by hand.
 
@@ -139,6 +144,7 @@ Test switches, read from the environment:
 
 ```
 src/engine.*      zip and RAR reading, space planning, extract + truncate / hole punching
+src/zipcrypt.*    ZipCrypto and WinZip AES decryption (Windows CNG)
 src/gfx.*         Direct2D / DirectWrite drawing in the ZeroZip style, with the embedded fonts
 src/main.cpp      the window, its screens and input, and the engine on a worker thread
 src/shell.cpp     ZeroZipShell.dll, the Windows 11 right-click entry

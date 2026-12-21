@@ -25,7 +25,9 @@ struct ZipEntry {
     uint16_t madeBy = 0;
     bool isDir = false;
     bool shadowed = false;  // an entry with the same name comes later in the zip, and wins
-    bool crcKnown = true;   // a RAR can keep a BLAKE2 hash instead, which isn't checked here
+    bool crcKnown = true;   // a RAR can keep a BLAKE2 hash instead, which isn't checked here; WinZip's AE-2 has no CRC
+    uint8_t crypt = 0;      // zip: 0 not encrypted, 1 ZipCrypto (traditional PKWARE), 2 WinZip AES
+    uint8_t aesBits = 0;    // AES strength as stored: 1, 2, 3 for 128, 192, 256 bits
     uint32_t vol = 0;       // RAR: the volume the file starts in
 };
 
@@ -70,6 +72,9 @@ struct Analysis {
     size_t punchFiles = 0;
     std::vector<std::wstring> punchNames;
     std::wstring lost;            // a file a previous run lost partway through; it is skipped
+    bool encrypted = false;       // a password is needed: some files are encrypted, or a RAR's names are
+    bool passwordOk = false;      // the password given was checked and works
+    bool badPassword = false;     // a password was given and it's wrong
 };
 
 struct Progress {
@@ -91,7 +96,13 @@ std::wstring ArchiveName(const std::wstring& path);
 
 // An empty dest picks one: where a stopped run was going, else next to the zip
 // if it has a single top folder, else a folder named after the zip.
-bool Analyze(const std::wstring& zip, const std::wstring& dest, Analysis& a, std::wstring& err);
+//
+// Encrypted files with no password still give a full plan, with `encrypted` set. With a
+// password, `passwordOk` or `badPassword` says whether it works. A RAR whose file names
+// are encrypted can't be listed without it: that returns false with `encrypted` set (and
+// `badPassword` if one was given), and `name` filled in.
+bool Analyze(const std::wstring& zip, const std::wstring& dest, Analysis& a, std::wstring& err,
+             const std::wstring& password = L"");
 
 class Extractor {
 public:
@@ -108,9 +119,10 @@ public:
 
     // Runs on the calling thread until finished, stopped or failed. Returns true
     // when the whole zip was extracted and removed; false with an empty `err`
-    // means it was stopped.
+    // means it was stopped. An encrypted archive with no password, or a wrong one, fails
+    // before anything is removed. The password is only held for the call, never saved.
     bool Run(const std::wstring& zip, const std::wstring& dest, ProgressFn onProgress, LogFn onFile,
-             std::wstring& err);
+             std::wstring& err, const std::wstring& password = L"");
 
     void Pause(bool on);
     // A file being extracted in hole-punch mode can't be stopped halfway, so a

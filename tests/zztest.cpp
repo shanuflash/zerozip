@@ -1,6 +1,7 @@
 // Command-line driver for the engine, used by tests/run_tests.py.
 //   zztest plan ZIP [DEST]
 //   zztest run ZIP DEST [--stop-after N] [--stop-while-punching]
+// A password for an encrypted archive comes from the ZEROZIP_TEST_PASSWORD environment variable.
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -14,19 +15,30 @@ static std::string U8(const std::wstring& w) {
     return s;
 }
 
+static std::wstring Password() {
+    wchar_t v[256];
+    DWORD n = GetEnvironmentVariableW(L"ZEROZIP_TEST_PASSWORD", v, 256);
+    return n && n < 256 ? std::wstring(v, n) : std::wstring();
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc < 3) return 2;
     std::wstring mode = argv[1], zip = argv[2], dest = argc > 3 ? argv[3] : L"";
-    std::wstring err;
+    std::wstring err, password = Password();
     if (mode == L"plan") {
         Analysis a;
-        if (!Analyze(zip, dest, a, err)) { printf("error: %s\n", U8(err).c_str()); return 1; }
+        if (!Analyze(zip, dest, a, err, password)) {
+            printf("error: %s\nencrypted=%d passwordOk=%d badPassword=%d name=%s\n", U8(err).c_str(), a.encrypted,
+                   a.passwordOk, a.badPassword, U8(a.name).c_str());
+            return 1;
+        }
         printf("dest=%s\nfiles=%zu dirs=%zu present=%zu unpacked=%llu toWrite=%llu\n", U8(a.dest).c_str(), a.files,
                a.dirs, a.present, a.unpacked, a.toWrite);
         printf("free=%llu minFree=%lld endFree=%lld normalNeed=%llu sameVolume=%d resuming=%d singleRoot=%d\n",
                a.freeBytes, a.minFree, a.endFree, a.normalNeed, a.sameVolume, a.resuming, a.singleRoot);
         printf("problems=%zu punchFiles=%zu sparse=%d lost=%s\n", a.problemCount, a.punchFiles, a.sparse,
                U8(a.lost).c_str());
+        printf("encrypted=%d passwordOk=%d badPassword=%d\n", a.encrypted, a.passwordOk, a.badPassword);
         for (auto& p : a.problems) printf("  %s: %s\n", U8(p.name).c_str(), U8(p.reason).c_str());
         return 0;
     }
@@ -52,7 +64,7 @@ int wmain(int argc, wchar_t** argv) {
             printf("%s %s\n", tag, U8(name).c_str());
             if (++files == stopAfter) ex.Stop();
         },
-        err);
+        err, password);
     if (ok) { printf("done\n"); return 0; }
     if (err.empty()) { printf("stopped\n"); return 3; }
     printf("error: %s\n", U8(err).c_str());
