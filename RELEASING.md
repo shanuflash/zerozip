@@ -52,7 +52,7 @@ over the signed installer.
 Once SignPath has approved the project (SignPath Foundation, free for open source):
 
 1. In SignPath, create the project, a signing policy (for example `release-signing`) and two artifact
-   configurations: one that signs `ZeroZip.exe` and `build/ZeroZipShell.dll` inside the zip, and one that signs the
+   configurations: one that signs `ZeroZip.exe` and `build/ZeroZipShell.dll` inside the zip (`build/ZeroZip.msix` is in the zip too and goes through unsigned), and one that signs the
    setup exe.
 2. Add the SignPath API token as the repo secret `SIGNPATH_API_TOKEN`, with `gh secret set SIGNPATH_API_TOKEN`.
 3. In `release.yml`, in both `sign-binaries` and `sign-installer`: delete the `if: false` line and replace the

@@ -69,11 +69,12 @@ jobs:
       - name: Run the tests
         run: python tests\run_tests.py
 
-      - name: Build ZeroZip.exe and ZeroZipShell.dll
+      - name: Build ZeroZip.exe, ZeroZipShell.dll and ZeroZip.msix
         shell: cmd
         run: build.bat
 
-      # Unsigned binaries. When SignPath is on, sign-binaries signs these before they are packed.
+      # Unsigned binaries. When SignPath is on, sign-binaries signs the exe and DLL before they are packed.
+      # ZeroZip.msix is the unsigned right-click menu package; the installer packs it as it is.
       - id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -81,13 +82,14 @@ jobs:
           path: |
             ZeroZip.exe
             build/ZeroZipShell.dll
+            build/ZeroZip.msix
           if-no-files-found: error
           retention-days: 7
 
   # SignPath step 1: sign ZeroZip.exe and ZeroZipShell.dll BEFORE they go into the installer.
   # Disabled until SignPath approves the project. To enable: delete the `if: false` line, fill in the
   # four placeholders, add the SIGNPATH_API_TOKEN secret (see RELEASING.md). In SignPath the artifact
-  # configuration must sign the two files and keep the layout ZeroZip.exe + build/ZeroZipShell.dll.
+  # configuration must sign the two files and keep the layout ZeroZip.exe + build/ZeroZipShell.dll + build/ZeroZip.msix (the .msix is passed through unsigned).
   sign-binaries:
     if: false  # SignPath not enabled yet
     needs: build
@@ -149,7 +151,7 @@ jobs:
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found after install' }
 
-      # "prebuilt" makes build.bat pack the ZeroZip.exe and ZeroZipShell.dll already in place
+      # "prebuilt" makes build.bat pack the ZeroZip.exe, ZeroZipShell.dll and ZeroZip.msix already in place
       # instead of recompiling them, which would throw the signatures away.
       - name: Build the installer
         shell: cmd
