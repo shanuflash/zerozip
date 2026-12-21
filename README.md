@@ -175,6 +175,8 @@ Test switches, read from the environment:
 | `ZEROZIP_UPDATE_DELAY_MS=<ms>` | The first check this long after start, ignoring the once-a-day limit. |
 | `ZEROZIP_UPDATE_LOG=<file>` | Appends what the updater did and why it refused something. |
 
+The three `ZEROZIP_UPDATE_*` switches, and the updater itself, are off when ZeroZip runs as administrator.
+
 `tests/make_e2e_zip.py` builds a game-like zip, about 2.4 GB with `--big`, for trying the app by hand.
 
 ## Layout

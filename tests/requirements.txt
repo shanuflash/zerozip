@@ -1,0 +1,6 @@
+# What the CI runner installs for tests\run_tests.py (Python 3.12, Windows x64), hash-checked:
+#   python -m pip install --require-hashes --only-binary=:all: -r tests/requirements.txt
+# Only the win_amd64 cp312 wheel's hash is listed. For another Python or platform, `pip install zstandard`
+# is enough locally; to bump this, take the hash from https://pypi.org/pypi/zstandard/<version>/json.
+zstandard==0.26.0 \
+    --hash=sha256:9e8bab3f46895deceff6f1476d06023c691ba4915d3b40f593a93af30621212a

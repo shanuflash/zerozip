@@ -80,6 +80,7 @@ const
 
 var
   HadMenu: Boolean;          // the right-click entry was there before this setup started
+  Relaunched: Boolean;       // ZeroZip has been started again after a self-update (once)
   OldPortableExe: String;    // the 1.x exe the registry pointed to, if it was somewhere else
 
 // Setup runs elevated, and by another admin account's credentials if that is who approved the
@@ -109,9 +110,13 @@ end;
 function PsQuote(const S: String): String;
 var
   T: String;
+  C: Integer;
 begin
   T := S;
   StringChangeEx(T, '''', '''''', True);
+  // PowerShell also reads U+2018 to U+201B as single quotes, so they are doubled too.
+  for C := $2018 to $201B do
+    StringChangeEx(T, Chr(C), Chr(C) + Chr(C), True);
   Result := '''' + T + '''';
 end;
 
@@ -167,8 +172,8 @@ function InitializeSetup: Boolean;
 var
   Waited: Integer;
 begin
-  // The updater starts Setup and then closes ZeroZip, so give it a moment to go instead of
-  // letting the AppMutex check fail a silent setup.
+  // The updater starts Setup (which elevates itself) and then closes ZeroZip and any other ZeroZip
+  // windows, so give them a moment to go instead of letting the AppMutex check fail a silent setup.
   if RelaunchRequested then
   begin
     Waited := 0;
@@ -230,8 +235,6 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  Code: Integer;
 begin
   if CurStep = ssInstall then
     PrepareForInstall
@@ -241,12 +244,41 @@ begin
     RegWriteStringValue(HKEY_CURRENT_USER, 'Software\ZeroZip', 'Path', ExpandConstant('{app}\ZeroZip.exe'));
     if WantMenu then
       AddMenu;
-  end
-  else if CurStep = ssDone then
+  end;
+end;
+
+// Where ZeroZip.exe is, or '' if it isn't there (an early or failed Setup may not have {app} yet).
+function InstalledExe: String;
+var
+  Dir: String;
+begin
+  Result := '';
+  try
+    Dir := ExpandConstant('{app}');
+  except
+    Dir := '';
+  end;
+  if (Dir = '') or not FileExists(AddBackslash(Dir) + 'ZeroZip.exe') then
+    if not RegQueryStringValue(HKEY_LOCAL_MACHINE, 'Software\ZeroZip', 'InstallDir', Dir) then
+      Dir := '';
+  if (Dir <> '') and FileExists(AddBackslash(Dir) + 'ZeroZip.exe') then
+    Result := AddBackslash(Dir) + 'ZeroZip.exe';
+end;
+
+// After a silent self-update ZeroZip comes back as the user, not as the elevated Setup. This runs
+// however Setup ends, so a setup that failed or gave up (another ZeroZip still open, say) still
+// brings the old ZeroZip back, because the updater has already closed it.
+procedure DeinitializeSetup;
+var
+  Exe: String;
+  Code: Integer;
+begin
+  if RelaunchRequested and not Relaunched then
   begin
-    // After a silent self-update, ZeroZip comes back as the user, not as the elevated Setup.
-    if RelaunchRequested then
-      ExecAsOriginalUser(ExpandConstant('{app}\ZeroZip.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code);
+    Relaunched := True;
+    Exe := InstalledExe;
+    if Exe <> '' then
+      ExecAsOriginalUser(Exe, '', '', SW_SHOWNORMAL, ewNoWait, Code);
   end;
 end;
 

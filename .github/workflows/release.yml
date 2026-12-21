@@ -44,6 +44,8 @@ jobs:
           $rc = Get-Content src/resource.h -Raw
           if ($rc -notmatch '#define\s+ZEROZIP_VERSION_STR\s+"([^"]+)"') { throw 'ZEROZIP_VERSION_STR not found in src/resource.h' }
           $src = $Matches[1]
+          # It ends up in file names and paths below, so it must be plain digits and dots ([0-9], since \d also matches other scripts' digits).
+          if ($src -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') { throw "Version '$src' in src/resource.h is not X.Y.Z" }
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $tag = $env:GITHUB_REF_NAME -replace '^v', ''
             if ($tag -ne $src) { throw "Tag v$tag does not match src/resource.h version $src" }
@@ -59,7 +61,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - run: python -m pip install zstandard
+      # Pinned and hash-checked (tests/requirements.txt: the win_amd64 cp312 wheel).
+      - run: python -m pip install --require-hashes --only-binary=:all: -r tests/requirements.txt
 
       - name: Build the test driver
         shell: cmd
@@ -150,6 +153,8 @@ jobs:
           Start-Process -Wait -FilePath $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/ALLUSERS'
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found after install' }
+          # build.bat uses exactly this one, not whatever it would find on PATH.
+          "ISCC=$iscc" >> $env:GITHUB_ENV
 
       # "prebuilt" makes build.bat pack the ZeroZip.exe, ZeroZipShell.dll and ZeroZip.msix already in place
       # instead of recompiling them, which would throw the signatures away.
@@ -159,8 +164,11 @@ jobs:
 
       - name: Check the installer is there
         shell: pwsh
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          $f = "build\ZeroZip-${{ needs.build.outputs.version }}-setup.exe"
+          if ($env:VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') { throw "Bad version '$env:VERSION'" }
+          $f = "build\ZeroZip-$env:VERSION-setup.exe"
           if (-not (Test-Path $f)) { throw "$f was not built" }
           Get-Item $f | Select-Object Name, Length
 
@@ -240,6 +248,7 @@ jobs:
       - name: Sign the installer for the updater (.sig)
         shell: pwsh
         run: |
+          if ($env:VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') { throw "Bad version '$env:VERSION'" }
           $setup = Join-Path $PWD "dist\ZeroZip-$env:VERSION-setup.exe"
           if (-not (Test-Path $setup)) { throw "$setup is missing" }
           ./tools/sign-release.ps1 -Sign $setup -Key $env:RELEASE_KEY_PATH
@@ -266,9 +275,11 @@ jobs:
             "",
             "SHA-256 of ``ZeroZip-$env:VERSION-setup.exe``: ``$env:SETUP_SHA256`` (winget needs it)."
           ) | Set-Content -Path $notes -Encoding utf8
-          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          $view = gh release view $tag --json isDraft --repo $env:GITHUB_REPOSITORY 2>$null
           if ($LASTEXITCODE -eq 0) {
-            # Re-run of the workflow: the release exists, replace its assets.
+            # Re-run of the workflow: the release exists. Its assets are replaced only while it is still a
+            # draft; a published release is what people (and the updater) download, so it is left alone.
+            if (-not (($view | ConvertFrom-Json).isDraft)) { throw "Release $tag is already published, not replacing its assets" }
             gh release upload $tag $setup "$setup.sig" --clobber --repo $env:GITHUB_REPOSITORY
           } else {
             gh release create $tag $setup "$setup.sig" --draft --verify-tag --title $tag --notes-file $notes --repo $env:GITHUB_REPOSITORY

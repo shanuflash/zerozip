@@ -6,7 +6,8 @@ installer, signs it for the updater and creates a **draft** release. Nothing is 
 ## Checklist
 
 1. **Bump the version.** `ZEROZIP_VERSION`, `ZEROZIP_VERSION_STR` and `ZEROZIP_PACKAGE_VERSION` in
-   `src/resource.h` (the menu package version also goes in `assets/package/AppxManifest.xml`). Commit.
+   `src/resource.h`. `build.bat` stamps `ZEROZIP_PACKAGE_VERSION` into the menu package's manifest, so there is
+   nothing else to edit. Commit.
 2. **Tag and push.** The tag must match `ZEROZIP_VERSION_STR`, or the workflow stops.
    ```
    git tag vX.Y.Z
@@ -41,6 +42,11 @@ The workflow decodes it into a temp file, runs `tools/sign-release.ps1 -Sign <in
 and deletes the file in a step that runs even when signing fails. Keep the original key file somewhere
 safe and offline: losing it means shipping a new public key in a build, and leaking it lets anyone sign
 updates.
+
+**Recommended:** keep the secret as it is for now, but consider moving it to a protected GitHub
+environment named `release` (Settings, Environments: required reviewers, and only `v*` tags may deploy),
+moving the secret there, and adding `environment: release` to the `release` job in the workflow. Then no
+run can use the signing key without someone approving it, and a branch or a changed workflow can't reach it.
 
 ## Code signing with SignPath
 

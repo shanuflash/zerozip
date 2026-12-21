@@ -2,6 +2,7 @@
 // is newer, downloads its setup and signature to %LOCALAPPDATA%\ZeroZip\Updates and verifies them.
 // The window only shows the result (a ready update and an Update button) and starts the install.
 // Everything here is called on the UI thread; the network work never is.
+// In an elevated process none of it does anything: no checks, downloads, deletions or installs.
 #pragma once
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -26,13 +27,18 @@ bool On();                 // the CheckUpdates setting
 void SetOn(bool on);       // turns it on or off; off also forgets a downloaded update
 bool Checking();           // a check or download is going on
 bool Ready();              // a newer version is downloaded and verified
-bool Installing();         // the setup is being started (the admin prompt may be up)
+bool Installing();         // the setup is being started (ZeroZip is about to close)
 std::wstring ReadyVersion();   // "2.1.0" while Ready()
 std::wstring Caption();        // the line under "Updates" on the home screen
 
+// The registered window message a ZeroZip window answers with nonzero while it is extracting or
+// reading a zip; the updater asks other windows with it before starting the setup.
+UINT BusyMessage();
+
 void OnTimer();
 void OnResult(LPARAM result);
-void StartInstall();       // checks the download again, then runs its setup elevated
+void StartInstall();       // checks the download again, asks other ZeroZip windows to close, runs its setup
+                           // (which elevates itself and relaunches ZeroZip as the user)
 bool OnInstall(WPARAM outcome);   // true when the setup is running and the app should close
 
 }  // namespace upd

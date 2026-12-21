@@ -3,7 +3,8 @@
      only holds this file and its logos; the DLL lives in ZeroZip's install folder, which is
      the package's external location.
      It's unsigned, so the publisher carries the OID Windows requires for that, and ZeroZip's
-     code looks it up by this name and publisher. Raise the version along with ZeroZip's.
+     code looks it up by this name and publisher. build.bat replaces the Version below with
+     ZEROZIP_PACKAGE_VERSION from src/resource.h (raise it there, along with ZeroZip's).
      It goes on every file; the DLL shows the entry only for zips and split zips, so which
      files get it can change without installing the package again. -->
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"

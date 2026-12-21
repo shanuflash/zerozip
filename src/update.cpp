@@ -9,6 +9,15 @@
 // A failure deletes both files and nothing is installed. The signature is the real guard (a swapped
 // asset would carry its own digest); the digest catches a damaged download early.
 // Right before the setup is started, the file is hashed and its signature checked again.
+//
+// What this does and does not protect: the updates folder is the user's own, so anything running as the
+// user could also replace ZeroZip itself. The checks above stop a download that is not ours from being
+// started, and the file is held open (readers only) from the re-check until the process has been
+// created, so it can't be modified, replaced or renamed in between. The setup is started with the
+// normal "open" verb, as the user: Inno Setup elevates itself and keeps an unelevated copy of itself
+// for relaunching ZeroZip as the user. A folder or file in the updates path that is a reparse point
+// (junction, symlink) is treated as "no update" and never followed, and RedirectionGuard is on (main.cpp).
+// When the process itself is elevated the updater does nothing at all.
 #include "update.h"
 
 #include <bcrypt.h>
@@ -44,6 +53,9 @@
 namespace upd {
 namespace {
 
+constexpr wchar_t kUpdateMutex[] = L"Local\\ZeroZip.Update.{25DF0DBC-E33E-4208-B769-5F26377CC0CC}";
+constexpr wchar_t kBusyMessage[] = L"ZeroZip.Busy.{25DF0DBC-E33E-4208-B769-5F26377CC0CC}";
+
 // The release signing key (ECDSA P-256), a BCRYPT_ECCPUBLIC_BLOB. Made by tools/sign-release.ps1 -NewKey.
 const BYTE kPublicKey[72] = {
     0x45, 0x43, 0x53, 0x31, 0x20, 0x00, 0x00, 0x00, 0x53, 0xe6, 0x79, 0x1e,
@@ -70,6 +82,26 @@ bool g_ready = false;
 std::wstring g_readyVer, g_readySetup, g_readySig;
 std::string g_readySha;                     // the setup's SHA-256 (hex) when it was verified
 std::atomic<bool> g_onA{true}, g_extracting{false};
+bool g_busyNote = false;                    // the last Update click found another ZeroZip window busy
+const wchar_t* g_windowClass = L"ZeroZipWindow";   // (a test switch: the harness points it elsewhere)
+int g_elevatedOverride = -1;                // (a test switch: 0 or 1 instead of asking the token)
+
+// Is this process elevated? If the token can't be read, it is taken to be: the updater then does nothing.
+bool Elevated() {
+    if (g_elevatedOverride >= 0) return g_elevatedOverride != 0;
+    static const bool elevated = [] {
+        HANDLE t = nullptr;
+        bool e = true;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) {
+            TOKEN_ELEVATION te{};
+            DWORD n = 0;
+            if (GetTokenInformation(t, TokenElevation, &te, sizeof te, &n)) e = te.TokenIsElevated != 0;
+            CloseHandle(t);
+        }
+        return e;
+    }();
+    return elevated;
+}
 
 bool Abort() { return g_extracting.load() || !g_onA.load(); }
 
@@ -83,7 +115,7 @@ void Log(const wchar_t* fmt, ...) {
     va_end(ap);
     OutputDebugStringW((std::wstring(L"zerozip update: ") + line + L"\n").c_str());
     wchar_t path[MAX_PATH];
-    if (!GetEnvironmentVariableW(L"ZEROZIP_UPDATE_LOG", path, MAX_PATH)) return;   // a test switch
+    if (Elevated() || !GetEnvironmentVariableW(L"ZEROZIP_UPDATE_LOG", path, MAX_PATH)) return;   // a test switch
     FILE* f = nullptr;
     if (_wfopen_s(&f, path, L"ab") != 0 || !f) return;
     char u8[1800];
@@ -100,6 +132,9 @@ std::wstring Env(const wchar_t* name) {
     DWORD n = GetEnvironmentVariableW(name, v, ARRAYSIZE(v));
     return n && n < ARRAYSIZE(v) ? std::wstring(v, n) : std::wstring();
 }
+
+// The test switches (ZEROZIP_UPDATE_*) count only when not elevated.
+std::wstring TestEnv(const wchar_t* name) { return Elevated() ? std::wstring() : Env(name); }
 
 DWORD RegDword(const wchar_t* name, DWORD def) {
     DWORD v = 0, size = sizeof v;
@@ -118,7 +153,7 @@ DWORD NowSecs() {
 }
 
 // With ZEROZIP_UPDATE_API set (tests), the daily limit and its record in the registry are left alone.
-bool TestApi() { return !Env(L"ZEROZIP_UPDATE_API").empty(); }
+bool TestApi() { return !TestEnv(L"ZEROZIP_UPDATE_API").empty(); }
 
 std::wstring Widen(const std::string& s) {
     std::wstring w;
@@ -126,13 +161,60 @@ std::wstring Widen(const std::string& s) {
     return w;
 }
 
+// Is `dir` (an updates folder) and its parent, %LOCALAPPDATA%\ZeroZip, a real folder and not a reparse point?
+bool PlainFolders(const std::wstring& dir) {
+    const size_t cut = dir.rfind(L'\\');
+    if (cut == std::wstring::npos) return false;
+    for (const std::wstring& p : {dir, dir.substr(0, cut)}) {
+        const DWORD a = GetFileAttributesW(p.c_str());
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) || (a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            Log(L"%s is missing or a reparse point: no update", p.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+// Opens a file without following a reparse point at its name, and refuses one.
+HANDLE OpenPlain(const std::wstring& path, DWORD access, DWORD share, DWORD disposition) {
+    HANDLE h = CreateFileW(path.c_str(), access, share, nullptr, disposition, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return h;
+    BY_HANDLE_FILE_INFORMATION bi{};
+    if (!GetFileInformationByHandle(h, &bi) || (bi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        CloseHandle(h);
+        Log(L"%s is a reparse point or a folder: refused", path.c_str());
+        SetLastError(ERROR_REPARSE_POINT_ENCOUNTERED);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+// True if nothing is at `p` or it is a plain file (so a move onto it replaces a file, not a link's target).
+bool IsPlainOrMissing(const std::wstring& p) {
+    const DWORD a = GetFileAttributesW(p.c_str());
+    return a == INVALID_FILE_ATTRIBUTES || !(a & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
+}
+
+// Deletes a file in the updates folder. Nothing that is a reparse point or a folder is touched, and
+// nothing at all if the folders above it are reparse points or the process is elevated.
 void RemoveFile(const std::wstring& p) {
+    if (Elevated()) return;
+    const size_t cut = p.rfind(L'\\');
+    if (cut == std::wstring::npos || !PlainFolders(p.substr(0, cut))) return;
+    const DWORD a = GetFileAttributesW(p.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) return;
+    if (a & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) {
+        Log(L"not removing %s: a reparse point or a folder", p.c_str());
+        return;
+    }
     SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
     DeleteFileW(p.c_str());
 }
 
-// %LOCALAPPDATA%\ZeroZip\Updates, made if need be. Empty if that fails.
+// %LOCALAPPDATA%\ZeroZip\Updates, made if need be. Empty if that fails, or if either folder is a
+// reparse point (which is never followed), or if this process is elevated.
 std::wstring UpdatesDir() {
+    if (Elevated()) return {};
     std::wstring base = Env(L"LOCALAPPDATA");
     if (base.empty()) {
         PWSTR p = nullptr;
@@ -140,10 +222,33 @@ std::wstring UpdatesDir() {
         CoTaskMemFree(p);
     }
     if (base.empty()) return {};
-    std::wstring dir = base + L"\\ZeroZip\\Updates";
-    int r = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    return r == ERROR_SUCCESS || r == ERROR_ALREADY_EXISTS || r == ERROR_FILE_EXISTS ? dir : std::wstring();
+    const std::wstring zz = base + L"\\ZeroZip", dir = zz + L"\\Updates";
+    for (const std::wstring& p : {zz, dir}) {
+        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES && !CreateDirectoryW(p.c_str(), nullptr) &&
+            GetLastError() != ERROR_ALREADY_EXISTS)
+            return {};
+    }
+    return PlainFolders(dir) ? dir : std::wstring();
 }
+
+// One update at a time across all ZeroZip windows. Held on the thread that took it.
+struct UpdateLock {
+    HANDLE h;
+    bool held = false;
+    UpdateLock() : h(CreateMutexW(nullptr, FALSE, kUpdateMutex)) {
+        if (h) {
+            const DWORD w = WaitForSingleObject(h, 0);
+            held = w == WAIT_OBJECT_0 || w == WAIT_ABANDONED;
+        }
+        if (!held) Log(L"another ZeroZip window is updating: skipped");
+    }
+    ~UpdateLock() {
+        if (h && held) ReleaseMutex(h);
+        if (h) CloseHandle(h);
+    }
+    UpdateLock(const UpdateLock&) = delete;
+    UpdateLock& operator=(const UpdateLock&) = delete;
+};
 
 // ---- versions and JSON --------------------------------------------------------------------------
 
@@ -313,7 +418,7 @@ bool HashHandle(HANDLE f, BYTE out[32]) {
 
 // A .sig file: one line of base64 holding the 64 signature bytes (r then s).
 bool ReadSigFile(const std::wstring& path, BYTE sig[64]) {
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE f = OpenPlain(path, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING);
     if (f == INVALID_HANDLE_VALUE) return false;
     char buf[257];
     DWORD got = 0;
@@ -397,7 +502,7 @@ struct Endpoints {
 
 // GitHub, or the ZEROZIP_UPDATE_API override. A plain-http override is only taken for this PC.
 bool GetEndpoints(Endpoints& e) {
-    const std::wstring ov = Env(L"ZEROZIP_UPDATE_API");
+    const std::wstring ov = TestEnv(L"ZEROZIP_UPDATE_API");
     if (ov.empty()) {
         e.api.host = L"api.github.com";
         e.download.host = L"github.com";
@@ -548,8 +653,11 @@ bool ParseRelease(const std::string& body, Release& r) {
 
 // Downloads and verifies the release into the updates folder. All or nothing.
 Outcome Fetch(const Endpoints& e, const Release& r, Result& out) {
+    if (Elevated()) return Outcome::Aborted;
+    UpdateLock lock;
+    if (!lock.held) return Outcome::Aborted;
     const std::wstring dir = UpdatesDir();
-    if (dir.empty()) return Outcome::NetFail;
+    if (dir.empty()) return Outcome::Rejected;
     const std::wstring name = L"ZeroZip-" + r.ver + L"-setup.exe";
     const std::wstring setup = dir + L"\\" + name, sigFile = setup + L".sig", part = setup + L".part";
     const std::wstring urlBase = e.downloadPrefix + r.tag + L"/";
@@ -563,8 +671,9 @@ Outcome Fetch(const Endpoints& e, const Release& r, Result& out) {
         return o;
     };
 
-    HANDLE f = CreateFileW(part.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return Outcome::NetFail;
+    // CREATE_NEW: if anything is still there (RemoveFile leaves a reparse point alone), nothing is written.
+    HANDLE f = OpenPlain(part, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, CREATE_NEW);
+    if (f == INVALID_HANDLE_VALUE) return Outcome::Rejected;
     Log(L"downloading %s (%llu bytes)", name.c_str(), r.size);
     Sha256 sha;
     bool wrote = sha.ok;
@@ -595,7 +704,7 @@ Outcome Fetch(const Endpoints& e, const Release& r, Result& out) {
         CloseHandle(f);
         return fail(Abort() ? Outcome::Aborted : Outcome::NetFail);
     }
-    HANDLE sf = CreateFileW(sigFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE sf = OpenPlain(sigFile, GENERIC_WRITE, 0, CREATE_NEW);
     DWORD wr = 0;
     bool sigWritten = sf != INVALID_HANDLE_VALUE && WriteFile(sf, sigText.data(), DWORD(sigText.size()), &wr, nullptr) && wr == sigText.size();
     if (sf != INVALID_HANDLE_VALUE) CloseHandle(sf);
@@ -611,7 +720,7 @@ Outcome Fetch(const Endpoints& e, const Release& r, Result& out) {
         Log(L"the setup's version resource is not %s, discarding the download", r.ver.c_str());
         return fail(Outcome::Rejected);
     }
-    if (!MoveFileExW(part.c_str(), setup.c_str(), MOVEFILE_REPLACE_EXISTING)) return fail(Outcome::NetFail);
+    if (!IsPlainOrMissing(setup) || !MoveFileExW(part.c_str(), setup.c_str(), MOVEFILE_REPLACE_EXISTING)) return fail(Outcome::NetFail);
     out.ver = r.ver;
     out.setup = setup;
     out.sig = sigFile;
@@ -622,7 +731,7 @@ Outcome Fetch(const Endpoints& e, const Release& r, Result& out) {
 
 Outcome Check(Result& out) {
     Endpoints e;
-    if (Abort() || !GetEndpoints(e)) return Outcome::Aborted;
+    if (Elevated() || Abort() || !GetEndpoints(e)) return Outcome::Aborted;
     std::string body;
     if (!HttpGet(e.api, e.apiPath, true, 256 * 1024, 0, 20000, [&](const BYTE* p, DWORD n) {
             body.append(reinterpret_cast<const char*>(p), n);
@@ -648,6 +757,9 @@ Outcome Check(Result& out) {
 // At start-up: delete whatever is in the updates folder, except a complete, newer download that
 // still verifies (its signature and version), which is kept as the ready update. Off: delete all.
 void Tidy(bool keep, Result& out) {
+    if (Elevated()) return;
+    UpdateLock lock;
+    if (!lock.held) return;
     const std::wstring dir = UpdatesDir();
     if (dir.empty()) return;
     std::vector<std::wstring> names;
@@ -655,7 +767,8 @@ void Tidy(bool keep, Result& out) {
     HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (find != INVALID_HANDLE_VALUE) {
         do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName);
+            // a reparse point (or a folder) is neither kept nor followed nor deleted
+            if (!(fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) names.push_back(fd.cFileName);
         } while (FindNextFileW(find, &fd));
         FindClose(find);
     }
@@ -678,7 +791,7 @@ void Tidy(bool keep, Result& out) {
             }
         }
         if (!keepSetup.empty()) {
-            HANDLE f = CreateFileW(keepSetup.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            HANDLE f = OpenPlain(keepSetup, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING);
             std::string sha;
             bool ok = f != INVALID_HANDLE_VALUE && VerifyOpenSetup(f, keepSig, &sha);
             if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
@@ -708,6 +821,7 @@ void Post(Result* r) {
 }
 
 void StartWorker(bool scan) {
+    if (Elevated()) return;
     if (scan) {
         g_scanning = true;
     } else {
@@ -732,7 +846,7 @@ void StartWorker(bool scan) {
 // ---- scheduling and state (UI thread) ---------------------------------------------------------------
 
 void Schedule(DWORD ms) {
-    if (g_on && g_hwnd) SetTimer(g_hwnd, kTimer, ms, nullptr);
+    if (g_on && g_hwnd && !Elevated()) SetTimer(g_hwnd, kTimer, ms, nullptr);
 }
 
 void Forget() {   // no longer ready; the files go
@@ -746,7 +860,7 @@ void Forget() {   // no longer ready; the files go
 }
 
 void ScheduleFirst() {
-    const std::wstring ms = Env(L"ZEROZIP_UPDATE_DELAY_MS");   // a test switch
+    const std::wstring ms = TestEnv(L"ZEROZIP_UPDATE_DELAY_MS");   // a test switch
     if (!ms.empty()) {
         Schedule(DWORD(_wtoi(ms.c_str())));
         return;
@@ -763,45 +877,107 @@ void RecordCheck() {
 
 // ---- installing ------------------------------------------------------------------------------------
 
-enum Install : WPARAM { kLaunched, kCancelled, kRejected, kFailed };
+enum Install : WPARAM { kLaunched, kOthersBusy, kRejected, kFailed };
 
-// Worker thread. The setup is held open (readers only) from the re-check until it has been started,
-// so it can't be swapped in between.
+UINT BusyMessageId() {
+    static const UINT m = RegisterWindowMessageW(kBusyMessage);
+    return m;
+}
+
+struct Others {
+    std::vector<HWND> windows;
+    bool busy = false;
+};
+
+BOOL CALLBACK EnumOthers(HWND h, LPARAM lp) {
+    auto* o = reinterpret_cast<Others*>(lp);
+    wchar_t cls[64];
+    if (!GetClassNameW(h, cls, ARRAYSIZE(cls)) || wcscmp(cls, g_windowClass) != 0) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == GetCurrentProcessId()) return TRUE;
+    DWORD_PTR res = 0;
+    // No answer (hung, or a window we aren't allowed to message) counts as busy: it can't be closed either.
+    if (!SendMessageTimeoutW(h, BusyMessageId(), 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &res) || res) o->busy = true;
+    o->windows.push_back(h);
+    return TRUE;
+}
+
+// The setup's path as the file system names it, taken from the open handle, without the \?\ prefix
+// (CreateProcess takes the plain form). Empty on failure.
+std::wstring FinalPath(HANDLE f) {
+    DWORD n = GetFinalPathNameByHandleW(f, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!n) return {};
+    std::wstring s(n, L'\0');
+    n = GetFinalPathNameByHandleW(f, s.data(), DWORD(s.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!n || n >= s.size()) return {};
+    s.resize(n);
+    if (s.compare(0, 8, L"\\\\?\\UNC\\") == 0) return L"\\\\" + s.substr(8);
+    if (s.size() > 6 && s.compare(0, 4, L"\\\\?\\") == 0 && s[5] == L':') return s.substr(4);
+    return s;
+}
+
+// Worker thread. Checks the download once more, asks other ZeroZip windows to close, and starts the
+// setup as the user (the normal "open", not "runas": the setup elevates itself and keeps an unelevated
+// copy to relaunch ZeroZip with). The file is held open (readers only) from the re-check until the
+// process has been created, and the path started is the one the handle names.
 WPARAM RunSetup(const std::wstring& setup, const std::wstring& sig, const std::string& sha, const std::wstring& ver) {
-    HANDLE f = CreateFileW(setup.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    std::string now;
+    if (Elevated()) return kFailed;
+    UpdateLock lock;
+    if (!lock.held) return kFailed;
+    const size_t cut = setup.rfind(L'\\');
+    if (cut == std::wstring::npos || !PlainFolders(setup.substr(0, cut))) return kRejected;   // no update
+
+    HANDLE f = OpenPlain(setup, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING);
     int v[3];
     if (f == INVALID_HANDLE_VALUE) {
         Log(L"the downloaded setup is gone");
         return kRejected;
     }
     BYTE h[32];
-    bool ok = HashHandle(f, h);
-    now = ok ? Hex(h, 32) : std::string();
-    if (!ok || now != sha) {
+    const bool ok = HashHandle(f, h);
+    if (!ok || Hex(h, 32) != sha) {
         Log(L"the setup changed since it was verified, refused");
         CloseHandle(f);
         return kRejected;
     }
-    if (!VerifyOpenSetup(f, sig, nullptr) || !ParseVersion(ver.c_str(), v) || !VersionMatches(setup, v)) {
+    const std::wstring file = FinalPath(f);
+    if (file.empty()) {
+        Log(L"could not get the setup's path");
+        CloseHandle(f);
+        return kFailed;
+    }
+    if (!VerifyOpenSetup(f, sig, nullptr) || !ParseVersion(ver.c_str(), v) || !VersionMatches(file, v)) {
         CloseHandle(f);
         return kRejected;
     }
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    SHELLEXECUTEINFOW run{sizeof run};
-    run.fMask = SEE_MASK_FLAG_NO_UI;
-    run.hwnd = g_hwnd;
-    run.lpVerb = L"runas";
-    run.lpFile = setup.c_str();
-    run.lpParameters = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ZZRELAUNCH";
-    run.nShow = SW_HIDE;
-    const BOOL started = ShellExecuteExW(&run);
+
+    // Another ZeroZip window would keep the silent setup waiting on ZeroZip's mutex, and then stop it.
+    Others others;
+    EnumWindows(EnumOthers, reinterpret_cast<LPARAM>(&others));
+    if (others.busy) {
+        Log(L"another ZeroZip window is busy: not starting the setup");
+        CloseHandle(f);
+        return kOthersBusy;
+    }
+    std::wstring dir = file.substr(0, file.rfind(L'\\'));
+    std::wstring cmd = L"\"" + file + L"\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ZZRELAUNCH";
+    STARTUPINFOW si{sizeof si};
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    const BOOL started = CreateProcessW(file.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi);
     const DWORD error = GetLastError();
     CloseHandle(f);
-    CoUninitialize();
-    if (started) return kLaunched;
-    Log(L"starting the setup failed (error %lu)", error);
-    return error == ERROR_CANCELLED ? kCancelled : kFailed;
+    if (started) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        // Now the other windows are asked to go (the setup waits for them, up to 30 s).
+        for (HWND w : others.windows) PostMessageW(w, WM_CLOSE, 0, 0);
+        return kLaunched;
+    }
+    Log(L"starting the setup %s in %s failed (error %lu)", file.c_str(), dir.c_str(), error);
+    return kFailed;
 }
 
 }  // namespace
@@ -811,9 +987,12 @@ WPARAM RunSetup(const std::wstring& setup, const std::wstring& sig, const std::s
 void Init(HWND hwnd) {
     g_hwnd = hwnd;
     g_on = g_onA = RegDword(L"CheckUpdates", 1) != 0;
+    if (Elevated()) return;   // as admin the row shows, but nothing is checked, downloaded, deleted or started
     StartWorker(true);
     if (g_on) ScheduleFirst();
 }
+
+UINT BusyMessage() { return BusyMessageId(); }
 
 void SetExtracting(bool extracting) { g_extracting = extracting; }
 
@@ -825,7 +1004,8 @@ std::wstring ReadyVersion() { return g_readyVer; }
 
 std::wstring Caption() {
     if (!g_on) return L"Not checking for updates";
-    if (g_installing) return L"Starting the update…";
+    if (g_installing) return L"ZeroZip will close and reopen";
+    if (g_busyNote) return L"Close other ZeroZip windows first";
     if (g_ready) return L"ZeroZip " + g_readyVer + L" is ready";
     if (g_checking) return L"Checking…";
     return L"Checked daily";
@@ -899,8 +1079,9 @@ void OnResult(LPARAM lp) {
 }
 
 void StartInstall() {
-    if (!g_on || !g_ready || g_installing || g_extracting) return;
+    if (!g_on || !g_ready || g_installing || g_extracting || Elevated()) return;
     g_installing = true;
+    g_busyNote = false;
     std::wstring setup = g_readySetup, sig = g_readySig, ver = g_readyVer;
     std::string sha = g_readySha;
     std::thread([setup, sig, sha, ver] {
@@ -914,12 +1095,13 @@ bool OnInstall(WPARAM outcome) {
     g_installing = false;
     InvalidateRect(g_hwnd, nullptr, FALSE);
     if (outcome == kLaunched) return true;
+    if (outcome == kOthersBusy) g_busyNote = true;
     if (outcome == kRejected) {   // the download isn't what was verified: it goes, and nothing is installed
         Forget();
         RecordCheck();
         Schedule(kDaySecs * 1000);
     }
-    return false;   // cancelled at the admin prompt or failed to start: the update stays ready
+    return false;   // other windows busy or the setup didn't start: the update stays ready
 }
 
 }  // namespace upd

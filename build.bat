@@ -57,11 +57,13 @@ cl %CFLAGS% /LD /Fobuild\ src\shell.cpp /Fe:build\ZeroZipShell.dll ^
 if exist build\package rmdir /s /q build\package
 mkdir build\package
 copy /y assets\package\* build\package >nul || exit /b 1
+rem The package version comes from ZEROZIP_PACKAGE_VERSION in src\resource.h, stamped into the copy.
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\stamp-manifest.ps1 -Header src\resource.h -Manifest build\package\AppxManifest.xml >nul || exit /b 1
 "%WindowsSdkVerBinPath%x64\makeappx.exe" pack /d build\package /p build\ZeroZip.msix /nv /o >nul || exit /b 1
 
 rc /nologo /fo build\zerozip.res src\zerozip.rc || exit /b 1
 cl %CFLAGS% /Fobuild\ src\main.cpp src\gfx.cpp src\engine.cpp src\zipcrypt.cpp src\update.cpp build\zerozip.res build\deps.lib build\unrar.lib /Fe:ZeroZip.exe ^
-   /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF user32.lib ole32.lib shell32.lib shlwapi.lib dwmapi.lib advapi32.lib ^
+   /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /DEPENDENTLOADFLAG:0x800 user32.lib ole32.lib shell32.lib shlwapi.lib dwmapi.lib advapi32.lib ^
    d2d1.lib dwrite.lib kernel32.lib bcrypt.lib || exit /b 1
 echo Built ZeroZip.exe
 
@@ -69,8 +71,12 @@ if /i "%1"=="setup" goto :setup
 exit /b 0
 
 :setup
-rem The installer: Inno Setup 6.7 or newer, build\ZeroZip-<version>-setup.exe.
-set "ISCC="
+rem The installer: Inno Setup 6.7 or newer, build\ZeroZip-<version>-setup.exe. An ISCC environment
+rem variable (CI sets it to the Inno Setup it checked) is used as it is; otherwise it is looked for.
+if defined ISCC if not exist "%ISCC%" (
+    echo ISCC is set to "%ISCC%", which is not there.
+    exit /b 1
+)
 set "PF86=%ProgramFiles(x86)%"
 for %%d in ("%LOCALAPPDATA%\Programs\Inno Setup 7" "%PF86%\Inno Setup 7" "%ProgramFiles%\Inno Setup 7" "%LOCALAPPDATA%\Programs\Inno Setup 6" "%PF86%\Inno Setup 6" "%ProgramFiles%\Inno Setup 6") do (
     if not defined ISCC if exist "%%~d\ISCC.exe" set "ISCC=%%~d\ISCC.exe"
