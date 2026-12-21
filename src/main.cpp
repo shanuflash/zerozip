@@ -44,7 +44,7 @@ constexpr wchar_t kRunningMutex[] = L"ZeroZip.Running.{25DF0DBC-E33E-4208-B769-5
 // Segoe Fluent Icons / Segoe MDL2 Assets
 constexpr wchar_t kGlyphDownload[] = L"\xE896", kGlyphFolder[] = L"\xE8B7", kGlyphDrive[] = L"\xEDA2",
                   kGlyphCheck[] = L"\xE73E", kGlyphError[] = L"\xEB90", kGlyphWarning[] = L"\xE7BA",
-                  kGlyphPause[] = L"\xE769", kGlyphPlay[] = L"\xE768", kGlyphArrow[] = L"\xE72A",
+                  kGlyphPause[] = L"\xE769", kGlyphPlay[] = L"\xE768",
                   kGlyphClose[] = L"\xE711", kGlyphKey[] = L"\xE192", kGlyphEye[] = L"\xE7B3", kGlyphEyeOff[] = L"\xED1A";
 
 enum class Screen { Home, Reading, Ready, Running, End };
@@ -177,10 +177,10 @@ D2D1_RECT_F Card(const D2D1_RECT_F& r) {
 float ButtonWidth(const std::wstring& label, Kind kind) {
     if (kind == Kind::Icon) return kButtonH;
     float text = g_gfx.TextWidth(label, Font::BodyStrong);
-    return kind == Kind::Ghost ? 16 + text + 16 : 16 + text + 10 + 26 + 5;
+    return 20 + text + 20;
 }
 
-// Pill buttons; a primary one carries an arrow in a small round tip on the right.
+// Pill buttons: a mint primary one, ghost ones for the rest, and square-ish icon ones.
 void Button(int id, float x, float y, const std::wstring& label, Kind kind, bool enabled = true,
             const wchar_t* glyph = nullptr) {
     const Theme& t = g_gfx.theme;
@@ -205,12 +205,7 @@ void Button(int id, float x, float y, const std::wstring& label, Kind kind, bool
     if (kind == Kind::Icon) {
         g_gfx.Text(glyph, Font::Icon16, R(r.left, r.top + (h - 16) / 2, r.right - r.left, 18), ink, Align::Center);
     } else {
-        g_gfx.Text(label, Font::BodyStrong, R(r.left + 16, r.top + (h - 20) / 2, r.right - r.left - 16, 20), ink);
-        if (solid) {
-            D2D1_POINT_2F c = {r.right - 5 - 13 + (hover ? 1.5f : 0), r.top + h / 2};   // the tip leans forward on hover
-            g_gfx.Circle(c, 13, D2D1::ColorF(t.accentInk.r, t.accentInk.g, t.accentInk.b, .12f));
-            g_gfx.Text(kGlyphArrow, Font::Icon16, R(c.x - 9, c.y - 8, 18, 18), ink, Align::Center);
-        }
+        g_gfx.Text(label, Font::BodyStrong, R(r.left, r.top + (h - 20) / 2, r.right - r.left, 20), ink, Align::Center);
     }
     if (g_keyboard && g_focus == id)
         g_gfx.Stroke(D2D1::RectF(r.left - 3, r.top - 3, r.right + 3, r.bottom + 3), t.accentLine, radius + 3, 2);
