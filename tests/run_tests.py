@@ -446,7 +446,7 @@ def main():
 
     # entries that would fail partway block the run and leave the zip alone
     for name, ents, why in (
-        ("evil.zip", [("../evil.txt", b"x", 0, 0)], "unsafe path"),
+        ("evil.zip", [("../evil.txt", b"x", 0, 0)], "path leads outside the folder"),
         ("strong.zip", [("a.txt", b"x", 0, 0x40)], "PKWARE strong encryption"),
         ("strong-cd.zip", [("a.txt", b"x", 0, 0x2000)], "PKWARE strong encryption"),
         ("aes-bare.zip", [("a.txt", b"x", 99, 1)], "damaged AES"),

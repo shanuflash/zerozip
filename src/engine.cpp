@@ -81,11 +81,13 @@ std::wstring ErrText(DWORD code) {
     wchar_t* msg = nullptr;
     FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                    nullptr, code, 0, (LPWSTR)&msg, 0, nullptr);
-    std::wstring s = msg ? msg : L"Unknown error";
+    std::wstring s = msg ? msg : L"Windows gave no reason";
     LocalFree(msg);
     while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r' || s.back() == L'.')) s.pop_back();
     return s;
 }
+
+const wchar_t kOutOfMemory[] = L"ZeroZip ran out of memory. Close other apps, then try again.";
 
 bool ReadAt(HANDLE h, uint64_t off, void* buf, size_t n) {
     auto* p = static_cast<uint8_t*>(buf);
@@ -480,7 +482,7 @@ public:
         size_t i = 0;
         while (i + 1 < open.size() && parts[i + 1].start <= at) i++;
         if (!Shrink(open[i], at - parts[i].start)) {
-            err = L"Couldn't shrink the zip: " + ErrText(GetLastError());
+            err = L"Couldn't remove extracted files from the zip: " + ErrText(GetLastError());
             return false;
         }
         for (size_t j = parts.size(); j-- > i + 1;) {
@@ -503,7 +505,7 @@ public:
         Close();
         for (size_t j = parts.size(); j-- > 0;)
             if (!RemoveFile(parts[j].path)) {
-                err = L"Everything was extracted, but the empty zip couldn't be deleted: " + ErrText(GetLastError());
+                err = std::wstring(kEmptyZipKept) + L" (" + ErrText(GetLastError()) + L"). Delete it yourself to get the space back.";
                 return false;
             }
         return true;
@@ -569,7 +571,7 @@ bool FindParts(SetKind kind, const std::wstring& first, std::vector<uint64_t>& s
 
 // ---- reading the zip's index ------------------------------------------------
 
-const wchar_t kDamaged[] = L"The zip's file list is damaged or this is not a zip file.";
+const wchar_t kDamaged[] = L"It isn't a zip, or its file list is damaged.";
 
 // Where `off` on `disk` is in the joined archive. In a zip that is one disk, disk
 // numbers are ignored: some writers leave odd values in them.
@@ -581,7 +583,7 @@ bool OnDisk(const std::vector<uint64_t>& disks, uint64_t disk, uint64_t off, uin
 }
 
 const wchar_t kPartMissing[] = L"A part of this split zip is missing. Put all of its parts in the same folder.";
-const wchar_t kOnePart[] = L"This is one part of a split zip, and its other parts weren't found next to it.";
+const wchar_t kOnePart[] = L"This is one part of a split zip, and its other parts aren't next to it. Put all of its parts in the same folder.";
 
 // `buf` is the archive from its central directory, at `base`, to its end. `disks`
 // says where each disk of a spanned zip starts; anything else is one disk.
@@ -613,7 +615,7 @@ bool ParseTail(const uint8_t* buf, size_t len, uint64_t base, const std::vector<
     if (disks.size() > 1 && disk + 1 != disks.size()) { err = kPartMissing; return false; }
     if (!OnDisk(disks, cdDisk, cdOff, cdOff)) { err = kDamaged; return false; }
     if (cdOff != base) {
-        err = L"This zip has extra data around its contents (a self-extractor?) and isn't supported.";
+        err = L"ZeroZip can't extract zips with extra data around them, such as self-extractors.";
         return false;
     }
     if (count > len / 46) { err = kDamaged; return false; }
@@ -748,7 +750,7 @@ bool ReadLocalHeaders(Archive& arc, ZipIndex& idx, std::wstring& err) {
         e.data = e.offset + 30 + rd16(lh + 26) + rd16(lh + 28);
         uint64_t next = i + 1 < idx.entries.size() ? idx.entries[i + 1].offset : idx.tailOffset;
         if (e.data + e.csize > next) {
-            err = L"Entries in this zip overlap each other, so it can't be extracted in place.";
+            err = L"Files in this zip overlap each other, so ZeroZip can't extract it in place.";
             return false;
         }
     }
@@ -924,7 +926,7 @@ size_t EncryptionHeader(const ZipEntry& e) { return e.crypt == 2 ? zipcrypt::Aes
 size_t EncryptionTrailer(const ZipEntry& e) { return e.crypt == 2 ? zipcrypt::kAesMac : 0; }
 
 const wchar_t* MethodProblem(const ZipEntry& e) {
-    if (e.flags & 0x2040) return L"PKWARE strong encryption, which ZeroZip doesn't support";   // bits 6 and 13
+    if (e.flags & 0x2040) return L"PKWARE strong encryption";   // bits 6 and 13
     if (e.crypt && e.csize < EncryptionHeader(e) + EncryptionTrailer(e)) return L"damaged encryption data";
     switch (e.method) {
         case 0: case 8: case 93: return nullptr;
@@ -934,7 +936,7 @@ const wchar_t* MethodProblem(const ZipEntry& e) {
         case 95: return L"XZ compression";
         case 98: return L"PPMd compression";
         case 99: return L"damaged AES encryption data";
-        case 0xFFFE: return L"a link, which ZeroZip doesn't extract";
+        case 0xFFFE: return L"a link";
         default: return L"unknown compression";
     }
 }
@@ -971,7 +973,7 @@ void MapPaths(ZipIndex& idx, const std::wstring& destFull, const std::vector<std
         auto parts = SplitName(e.name);
         bool safe = !parts.empty();
         for (auto& p : parts) safe = CleanPart(p) && safe;
-        if (!safe) { bad.Add(e.name, parts.empty() ? L"empty name" : L"unsafe path (\"..\")"); continue; }
+        if (!safe) { bad.Add(e.name, parts.empty() ? L"has no name" : L"path leads outside the folder"); continue; }
         if (!e.isDir) {
             if (const wchar_t* m = MethodProblem(e)) { bad.Add(e.name, m); continue; }
             if (vol.fat && e.size > 0xFFFFFFFFull) { bad.Add(e.name, L"bigger than a FAT32 drive allows (4 GB)"); continue; }
@@ -1375,7 +1377,7 @@ struct Job {
 
     std::wstring Lost(const ZipEntry& e, const std::wstring& why) {
         return L"\"" + e.name + L"\" was lost: " + why +
-               L" after part of its zip data had already been freed. Open the zip again to carry on with the other files.";
+               L" after part of it was already removed from the zip. Open the zip again to resume the other files.";
     }
 
     enum class Pw { Ok, Wrong, Error };
@@ -1458,7 +1460,7 @@ struct Job {
         prog.verifying = false;
         prog.bytesDone = before;   // the file is extracted next, and counted then
         if (result == Auth::Ok && !cipher.Finish(mac)) {
-            err = L"\"" + e.name + L"\": it failed its check: the password may be wrong, or the zip is damaged. Nothing was removed for this file.";
+            err = L"\"" + e.name + L"\" failed its check. The password may be wrong, or the zip may be damaged. " + kNothingRemoved;
             result = Auth::Wrong;
         }
         return result;
@@ -1484,7 +1486,7 @@ struct Job {
         }
         if (punch) {
             if (!arc.MakeSparse(e.data, e.data + e.csize)) {
-                err = L"Couldn't prepare the zip for freeing space partway through a file: " + ErrText(GetLastError());
+                err = L"Couldn't prepare the zip to remove a file as it extracts: " + ErrText(GetLastError());
                 return false;
             }
             if (!WriteLostMarker(zipPath, e.offset)) {
@@ -1537,7 +1539,7 @@ struct Job {
             if (!punch || to < punchFrom + kWindow) return true;
             if (!FlushFileBuffers(file.h) || !arc.Punch(punchFrom, to)) {
                 io = true;
-                why = L"couldn't free its zip data: " + ErrText(GetLastError());
+                why = L"couldn't remove it from the zip: " + ErrText(GetLastError());
                 return false;
             }
             punched += to - punchFrom;
@@ -1590,7 +1592,7 @@ struct Job {
             }
             mz_inflateEnd(&s);
         } else {   // 93: Zstandard
-            if (!zstd && !(zstd = ZSTD_createDCtx())) { err = L"Out of memory."; return false; }
+            if (!zstd && !(zstd = ZSTD_createDCtx())) { err = kOutOfMemory; return false; }
             ZSTD_DCtx_reset(zstd, ZSTD_reset_session_only);
             ZSTD_DCtx_setParameter(zstd, ZSTD_d_windowLogMax, ZSTD_WINDOWLOG_MAX);   // allow --long archives
             while (ok && left) {
@@ -1627,14 +1629,13 @@ struct Job {
             if (e.crypt && !io) why.clear();   // whatever failed, a wrong password is the likeliest cause
             checkFailed = !io;
             if (why.empty())
-                why = e.crypt ? L"it failed its check: the password may be wrong, or the zip is damaged"
-                              : L"it failed its CRC check, so the zip may be damaged";
+                why = e.crypt ? L"it failed its check, so the password may be wrong or the zip damaged" : kCheckFailedWhy;
             if (punched) {
                 err = Lost(e, why + L",");
             } else {
                 if (punch) { DeleteFileW(LostMarkerPath(zipPath).c_str()); markerAt = UINT64_MAX; }
                 why[0] = wchar_t(towupper(why[0]));
-                err = L"\"" + e.name + L"\": " + why + L". Nothing was removed for this file.";
+                err = L"\"" + e.name + L"\": " + why + L". " + kNothingRemoved;
             }
             return false;
         }
@@ -1777,15 +1778,17 @@ std::wstring RarError(int code, const RarCallbacks& c) {
     if (c.password || code == ERAR_MISSING_PASSWORD) return L"This RAR is password protected.";
     if (c.bigDict || code == ERAR_LARGE_DICT) return L"This RAR needs more than 4 GB of memory to extract, which ZeroZip doesn't allow.";
     switch (code) {
-        case ERAR_NO_MEMORY: return L"Out of memory.";
+        case ERAR_NO_MEMORY: return kOutOfMemory;
         case ERAR_BAD_DATA:
             return c.encrypted ? L"The RAR failed its check: the password may be wrong, or the RAR is damaged."
                                : L"The RAR is damaged: its data failed its check.";
         case ERAR_BAD_ARCHIVE:
         case ERAR_UNKNOWN_FORMAT: return L"This RAR is damaged, or not a RAR file.";
         case ERAR_EOPEN: return L"Couldn't open the RAR. If WinRAR or another app has it open, close it and try again.";
-        case ERAR_EREAD: return L"Couldn't read the RAR.";
-        default: return L"Couldn't read the RAR (error " + std::to_wstring(code) + L").";
+        case ERAR_EREAD: return L"Couldn't read the RAR. Try again, and if it keeps failing, test it in WinRAR or 7-Zip.";
+        default:
+            return L"Couldn't read the RAR. Try again, and if it keeps failing, test it in WinRAR or 7-Zip. (UnRAR error " +
+                   std::to_wstring(code) + L")";
     }
 }
 
@@ -2050,7 +2053,7 @@ bool LoadRar(const RarNames& n, RarState& st, const std::wstring& password, std:
     }
     if (!ListRar(n, st, password, err)) return false;
     if (st.resuming && st.solid && st.from > 0) {
-        err = L"This solid RAR was stopped partway, and its first parts are already gone. A solid RAR can only be read from its "
+        err = L"This solid RAR was stopped partway, and its first parts are already deleted. A solid RAR can only be read from its "
               L"start, so it can't be resumed.";
         return false;
     }
@@ -2254,7 +2257,7 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
         if (t != RarPw::Ok) return false;
     }
     if (ExistingAncestor(dest) != dest && !MakeDirs(Extended(dest))) {
-        err = L"Couldn't create the destination folder: " + ErrText(GetLastError());
+        err = L"Couldn't create the folder to extract to: " + ErrText(GetLastError());
         return false;
     }
     if (!st.resuming && !WriteRarSidecar(n, st, dest, err)) return false;
@@ -2362,7 +2365,7 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
                 if (st.solid && free < need) {
                     for (size_t v = gone; v < vol && v < st.sizes.size(); v++) freed += st.sizes[v];
                     if (!sameVolume || free + freed < need || (needProof && !proved)) {
-                        err = L"Not enough free space for \"" + e.name + L"\". Free up a little space, then open the RAR again.";
+                        err = L"Not enough free space for \"" + e.name + L"\". Free up some space, then try again.";
                         return false;
                     }
                     if (!dropBefore(vol)) return false;
@@ -2372,7 +2375,7 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
                     return false;
                 }
                 if (FreeOn(dest) < need) {
-                    err = L"Not enough free space for \"" + e.name + L"\". Free up a little space, then open the RAR again.";
+                    err = L"Not enough free space for \"" + e.name + L"\". Free up some space, then try again.";
                     return false;
                 }
                 extract = true;
@@ -2414,10 +2417,11 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
                 r.prog.bytesDone = before;
                 if (stopped) return false;
                 if (why.empty() && rc == ERAR_BAD_DATA)
-                    why = (e.flags & 1) ? L"it failed its check: the password may be wrong, or the RAR is damaged"
+                    why = (e.flags & 1) ? L"it failed its check, so the password may be wrong or the RAR damaged"
                                         : L"it failed its check, so the RAR may be damaged";
                 if (why.empty()) why = RarError(rc, c);
-                err = L"\"" + e.name + L"\": " + why + L". Nothing was removed for this file.";
+                why[0] = wchar_t(towupper(why[0]));
+                err = L"\"" + e.name + L"\": " + why + L". " + kNothingRemoved;
                 return false;
             }
             if (!FlushFileBuffers(file.h)) { err = L"Couldn't save \"" + e.name + L"\": " + ErrText(GetLastError()); return false; }
@@ -2481,7 +2485,7 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
         if (ok != Job::Pw::Ok) return false;
     }
     if (ExistingAncestor(dest) != dest && !MakeDirs(Extended(dest))) {
-        err = L"Couldn't create the destination folder: " + ErrText(GetLastError());
+        err = L"Couldn't create the folder to extract to: " + ErrText(GetLastError());
         return false;
     }
 
@@ -2559,7 +2563,7 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
                     }
                 }
                 if (!fits && (!punch || freeNow + e.csize < e.size + kMargin + kWindow)) {
-                    err = L"Not enough free space for \"" + e.name + L"\". Free up a little space, then press Resume.";
+                    err = L"Not enough free space for \"" + e.name + L"\". Free up some space, then try again.";
                     return false;
                 }
                 if (!r.Extract(e, punch, err)) return false;

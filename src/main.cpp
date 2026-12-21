@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <appmodel.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -28,6 +29,8 @@
 #include "resource.h"
 #include "update.h"
 
+#pragma comment(lib, "comctl32.lib")   // TaskDialogIndirect; the manifest asks for version 6
+
 namespace {
 
 constexpr UINT WM_APP_ANALYSIS = WM_APP + 1;   // lParam: AnalysisResult*
@@ -42,14 +45,14 @@ constexpr double GiB = 1024.0 * 1024 * 1024;
 constexpr wchar_t kRunningMutex[] = L"ZeroZip.Running.{25DF0DBC-E33E-4208-B769-5F26377CC0CC}";   // the installer's AppMutex
 
 // Segoe Fluent Icons / Segoe MDL2 Assets
-constexpr wchar_t kGlyphDownload[] = L"\xE896", kGlyphFolder[] = L"\xE8B7", kGlyphDrive[] = L"\xEDA2",
+constexpr wchar_t kGlyphFolder[] = L"\xE8B7", kGlyphDrive[] = L"\xEDA2",
                   kGlyphCheck[] = L"\xE73E", kGlyphError[] = L"\xEB90", kGlyphWarning[] = L"\xE7BA",
-                  kGlyphPause[] = L"\xE769", kGlyphPlay[] = L"\xE768", kGlyphArrow[] = L"\xE72A",
-                  kGlyphClose[] = L"\xE711", kGlyphKey[] = L"\xE192", kGlyphEye[] = L"\xE7B3", kGlyphEyeOff[] = L"\xED1A";
+                  kGlyphPause[] = L"\xE769", kGlyphPlay[] = L"\xE768",
+                  kGlyphClose[] = L"\xE711", kGlyphStop[] = L"\xE71A", kGlyphLock[] = L"\xE72E", kGlyphEye[] = L"\xE7B3", kGlyphEyeOff[] = L"\xED1A";
 
 enum class Screen { Home, Reading, Ready, Running, End };
 enum class EndKind { Done, Stopped, Problem, CantOpen };
-enum Id { kNone, kBrowse, kChange, kCancel, kExtract, kPause, kStop, kOpen, kAnother, kResume, kRetry, kMenu, kPassword, kReveal, kUnlock, kUpdates, kUpdate };
+enum Id { kNone, kBrowse, kChange, kCancel, kExtract, kPause, kStop, kOpen, kAnother, kResume, kRetry, kMenu, kPassword, kReveal, kUpdates, kUpdate };
 enum class Kind { Primary, Ghost, Icon };
 enum class Tone { Good, Warn, Bad };
 
@@ -63,8 +66,9 @@ Microsoft::WRL::ComPtr<ITaskbarList3> g_taskbar;
 
 Screen g_screen = Screen::Home;
 EndKind g_end = EndKind::Done;
-std::wstring g_endText, g_zip, g_zipName, g_zipDest;   // the zip being read, what to call it, and the folder asked for
+std::wstring g_endText, g_endTitle, g_zip, g_zipName, g_zipDest;   // the zip being read, what to call it, and the folder asked for
 Analysis g_a;
+bool g_extractAfterUnlock = false;          // Extract was pressed on a password: carry on to extracting if it works
 bool g_namesHidden = false;                 // a RAR whose file names are encrypted: nothing is known until it's unlocked
 std::wstring g_password;                    // for the archive on screen only; wiped when it's left, never saved
 bool g_showPw = false, g_caretOn = false, g_caretTimer = false, g_active = true;
@@ -78,18 +82,19 @@ bool g_running = false, g_paused = false, g_closing = false;
 std::mutex g_mu;
 Progress g_shared;                 // written by the worker
 Progress g_prog;                   // the window's copy
-// The speed graph runs on its own clock and shows the last half minute sliding left at a steady
-// pace, so the curve only ever moves sideways. The clock stops while paused.
+// The speed graph is drawn against the job's progress, like Windows' copy dialog: the left edge is 0%, the
+// right edge 100%, and the curve ends where the job is. Samples are taken on a clock that stops while paused.
 struct Sample { double t, rate; uint64_t bytes; };
-std::deque<Sample> g_samples;                      // one every quarter second of run time
+std::deque<Sample> g_samples;                      // one every quarter second of run time, the last few
+struct TracePoint { double frac, rate; };
+std::vector<TracePoint> g_trace;                   // the whole run: progress 0..1 and a smoothed speed
 double g_clock = 0;                                // seconds extracting, not counting pauses
 ULONGLONG g_clockAt = 0;
 double g_rate = 0;                                 // a slower average, for the time remaining
 double g_shownRate = 0;                            // the speed in the graph's corner
 double g_top = 0;                                  // top of the graph, easing towards the visible peak
-constexpr double kStep = .25, kSpan = 30;
-constexpr double kDelay = 2 * kStep;               // the tip trails two samples behind, so it never has to guess
-int g_titlePct = -1;
+constexpr double kStep = .25;
+std::wstring g_titleLabel;                          // what the title bar shows now, so it's only set when it changes
 
 std::vector<Hit> g_hits;
 int g_hover = kNone, g_press = kNone, g_focus = kNone;
@@ -152,9 +157,9 @@ std::wstring Compact(const std::wstring& path, float width) {
     return out;
 }
 
-// "C:" reads better as "C Drive".
+// A drive as "C:".
 std::wstring DriveName(const std::wstring& vol) {
-    if (vol.size() >= 2 && vol[1] == L':') return std::wstring(1, wchar_t(towupper(vol[0]))) + L" Drive";
+    if (vol.size() >= 2 && vol[1] == L':') return std::wstring(1, wchar_t(towupper(vol[0]))) + L":";
     return vol.empty() ? L"the drive" : vol;
 }
 
@@ -177,10 +182,10 @@ D2D1_RECT_F Card(const D2D1_RECT_F& r) {
 float ButtonWidth(const std::wstring& label, Kind kind) {
     if (kind == Kind::Icon) return kButtonH;
     float text = g_gfx.TextWidth(label, Font::BodyStrong);
-    return kind == Kind::Ghost ? 16 + text + 16 : 16 + text + 10 + 26 + 5;
+    return 20 + text + 20;
 }
 
-// Pill buttons; a primary one carries an arrow in a small round tip on the right.
+// Pill buttons: a mint primary one, ghost ones for the rest, and square-ish icon ones.
 void Button(int id, float x, float y, const std::wstring& label, Kind kind, bool enabled = true,
             const wchar_t* glyph = nullptr) {
     const Theme& t = g_gfx.theme;
@@ -205,12 +210,7 @@ void Button(int id, float x, float y, const std::wstring& label, Kind kind, bool
     if (kind == Kind::Icon) {
         g_gfx.Text(glyph, Font::Icon16, R(r.left, r.top + (h - 16) / 2, r.right - r.left, 18), ink, Align::Center);
     } else {
-        g_gfx.Text(label, Font::BodyStrong, R(r.left + 16, r.top + (h - 20) / 2, r.right - r.left - 16, 20), ink);
-        if (solid) {
-            D2D1_POINT_2F c = {r.right - 5 - 13 + (hover ? 1.5f : 0), r.top + h / 2};   // the tip leans forward on hover
-            g_gfx.Circle(c, 13, D2D1::ColorF(t.accentInk.r, t.accentInk.g, t.accentInk.b, .12f));
-            g_gfx.Text(kGlyphArrow, Font::Icon16, R(c.x - 9, c.y - 8, 18, 18), ink, Align::Center);
-        }
+        g_gfx.Text(label, Font::BodyStrong, R(r.left, r.top + (h - 20) / 2, r.right - r.left, 20), ink, Align::Center);
     }
     if (g_keyboard && g_focus == id)
         g_gfx.Stroke(D2D1::RectF(r.left - 3, r.top - 3, r.right + 3, r.bottom + 3), t.accentLine, radius + 3, 2);
@@ -277,6 +277,23 @@ void Detail(float x, float y, float w, const std::wstring& label, const std::wst
     g_gfx.Text(value, Font::Body, R(x + 130, y, w - 130, 20), g_gfx.theme.text1);
 }
 
+// The size line under an archive's name: "7 files · 2.9 MB, extracts to 7.3 MB".
+std::wstring SizeLine(const Analysis& a) {
+    if (a.problemCount && !a.files) return Fmt(double(a.zipBytes));   // nothing in it can be listed
+    std::wstring s = Plural(a.files, L"file", L"files");
+    if (a.parts > 1) s += L" · " + Plural(a.parts, L"part", L"parts");
+    return s + L" · " + Fmt(double(a.zipBytes)) + L", extracts to " + Fmt(double(a.unpacked));
+}
+
+// A path cut down in the middle to fit `maxW` DIPs in font `f`.
+std::wstring FitPath(const std::wstring& path, Font f, float maxW) {
+    if (g_gfx.TextWidth(path, f) <= maxW) return path;
+    wchar_t out[MAX_PATH];
+    for (UINT chars = UINT(std::min<size_t>(path.size(), MAX_PATH - 1)); chars >= 8; chars--)
+        if (PathCompactPathExW(out, path.c_str(), chars, 0) && g_gfx.TextWidth(out, f) <= maxW) return out;
+    return path;
+}
+
 // ---- screens ---------------------------------------------------------------------------
 
 bool CanExtract() {
@@ -285,6 +302,9 @@ bool CanExtract() {
 
 // A password is asked for, and the field has the keyboard.
 bool Locked() { return g_screen == Screen::Ready && g_a.encrypted && !g_a.passwordOk; }
+
+// Extract is for a password to test while one is asked for (it goes on by itself if the password works), else for the plan.
+bool ExtractEnabled() { return Locked() ? !g_password.empty() && g_reading == 0 : CanExtract(); }
 bool Editing() { return Locked() && g_focus == kPassword; }
 
 void Wipe(std::wstring& s) {
@@ -294,19 +314,17 @@ void Wipe(std::wstring& s) {
 
 void WipePassword() { Wipe(g_password); }
 
-// The password field, drawn by hand like the rest, with its Unlock button beside it. Returns its height.
+// The password field, drawn by hand like the rest. Returns its height.
 constexpr float kFieldH = 44;
 
 float DrawLock(float x, float y, float w) {
     const Theme& t = g_gfx.theme;
-    std::wstring unlock = L"Unlock";
-    float bw = ButtonWidth(unlock, Kind::Primary), fw = w - bw - 10;
-    D2D1_RECT_F f = Card(R(x, y, fw, kFieldH));
+    D2D1_RECT_F f = Card(R(x, y, w, kFieldH));
     g_hits.push_back({kPassword, f, true});
     bool focus = g_focus == kPassword;
     if (focus) g_gfx.Stroke(f, t.accent, 12, 1.5f);
     if (focus && g_keyboard) g_gfx.Stroke(D2D1::RectF(f.left - 3, f.top - 3, f.right + 3, f.bottom + 3), t.accentLine, 15, 2);
-    g_gfx.Text(kGlyphKey, Font::Icon16, R(x + 16, y + 13, 18, 18), t.text2);
+    g_gfx.Text(kGlyphLock, Font::Icon16, R(x + 16, y + 13, 18, 18), t.text2);
 
     D2D1_RECT_F eye = R(f.right - 8 - 32, y + 6, 32, 32);   // show or hide the characters
     g_hits.push_back({kReveal, eye, true});
@@ -317,7 +335,7 @@ float DrawLock(float x, float y, float w) {
         g_gfx.Stroke(D2D1::RectF(eye.left - 3, eye.top - 3, eye.right + 3, eye.bottom + 3), t.accentLine, 11, 2);
 
     float left = x + 46, right = eye.left - 4, avail = right - left;
-    std::wstring shown = g_showPw ? g_password : std::wstring(g_password.size(), L'\u2022');
+    std::wstring shown = g_showPw ? g_password : std::wstring(g_password.size(), L'•');
     float tw = shown.empty() ? 0 : g_gfx.TextWidth(shown, Font::Body);
     float shift = std::max(0.f, tw - avail + 3);   // a long one slides left, so the caret stays in view
     g_gfx.PushClip(R(left, y + 2, avail + 2, kFieldH - 4));
@@ -326,57 +344,67 @@ float DrawLock(float x, float y, float w) {
     if (focus && g_active && g_caretOn) g_gfx.Line({left + tw - shift + 1, y + 12}, {left + tw - shift + 1, y + 32}, t.text1, 1.5f);
     g_gfx.PopClip();
     Wipe(shown);
-
-    Button(kUnlock, f.right + 10, y + (kFieldH - kButtonH) / 2, unlock, Kind::Primary, !g_password.empty());
     return kFieldH;
 }
 
 float DrawHome(float W) {
     const Theme& t = g_gfx.theme;
     float w = W - 2 * kPad;
-    D2D1_RECT_F in = Card(R(kPad, kPad, w, 196));
-    g_gfx.Stroke(D2D1::RectF(in.left + 8, in.top + 8, in.right - 8, in.bottom - 8), t.dashed, 8, 1, true);
-    float cx = kPad + w / 2, y = kPad + 28;
-    D2D1_RECT_F tile = R(cx - 26, y, 52, 52);
-    g_gfx.Fill(tile, t.accentTint, 15);
-    g_gfx.Stroke(tile, t.accentLine, 15);
-    g_gfx.Text(kGlyphDownload, Font::Icon28, R(tile.left, y + 11, 52, 32), t.accent, Align::Center);
-    g_gfx.Text(L"Drop a zip or RAR here", Font::Subtitle, R(kPad, y + 64, w, 28), t.text1, Align::Center);
+    // The dashed area is the drop zone itself.
+    constexpr float zoneH = 176;
+    g_gfx.Stroke(R(kPad, kPad, w, zoneH), t.dashed, 14, 1.5f, true);
+    float cx = kPad + w / 2, y = kPad + 36;
+    g_gfx.Text(L"Drop a zip or RAR here", Font::Subtitle, R(kPad, y, w, 28), t.text1, Align::Center);
+    g_gfx.Text(L"It's deleted as it extracts, so its files fit on a nearly full drive.", Font::Body, R(kPad + 12, y + 34, w - 24, 20), t.text2,
+               Align::Center);
     std::wstring choose = L"Choose file";
-    Button(kBrowse, cx - ButtonWidth(choose, Kind::Primary) / 2, y + 104, choose, Kind::Primary);
-    y = kPad + 196 + 12;
-    D2D1_RECT_F menu = R(kPad, y, w, 60);   // the whole row toggles it
-    Card(menu);
-    g_hits.push_back({kMenu, menu, !g_menuBusy});
-    g_gfx.Text(L"Right-click menu", Font::BodyStrong, R(kPad + 18, y + 10, w - 100, 20), t.text1);
-    if (g_menuBusy) g_gfx.Text(L"Waiting for Windows\u2026", Font::Caption, R(kPad + 18, y + 32, w - 100, 16), t.text2);
-    else if (!g_menuNote.empty()) g_gfx.Text(g_menuNote, Font::Caption, R(kPad + 18, y + 32, w - 100, 16), t.warn);
-    else g_gfx.Text(L"Extract with ZeroZip, on zips and RARs", Font::Caption, R(kPad + 18, y + 32, w - 100, 16), t.text2);
-    Switch(kMenu, kPad + w - 18 - 40, y + 19, g_menu);
-    y += 60 + 12;
-    D2D1_RECT_F updates = R(kPad, y, w, 60);   // the whole row toggles the daily check
-    Card(updates);
-    g_hits.push_back({kUpdates, updates, !upd::Installing()});
+    Button(kBrowse, cx - ButtonWidth(choose, Kind::Primary) / 2, y + 72, choose, Kind::Primary);
+    y = kPad + zoneH + 16;
+
+    // Right-click menu and Updates share one card; each row toggles its own switch.
+    constexpr float rowH = 64;
+    Card(R(kPad, y, w, 2 * rowH + 1));
     float switchX = kPad + w - 18 - 40;
-    g_gfx.Text(L"Updates", Font::BodyStrong, R(kPad + 18, y + 10, w - 100, 20), t.text1);
-    g_gfx.Text(upd::Caption(), Font::Caption, R(kPad + 18, y + 32, w - 100, 16), upd::Ready() ? t.accent : t.text2);
-    Switch(kUpdates, switchX, y + 19, upd::On());
+    D2D1_RECT_F menu = R(kPad, y, w, rowH);   // the whole row toggles it
+    g_hits.push_back({kMenu, menu, !g_menuBusy});
+    g_gfx.Text(L"Right-click menu", Font::BodyStrong, R(kPad + 18, y + 13, w - 100, 20), t.text1);
+    if (g_menuBusy) g_gfx.Text(L"Waiting for Windows…", Font::Caption, R(kPad + 18, y + 34, w - 100, 16), t.text2);
+    else if (!g_menuNote.empty()) g_gfx.Text(g_menuNote, Font::Caption, R(kPad + 18, y + 34, w - 100, 16), t.warn);
+    else g_gfx.Text(L"\"Extract with ZeroZip\" on zips and RARs", Font::Caption, R(kPad + 18, y + 34, w - 100, 16), t.text2);
+    Switch(kMenu, switchX, y + (rowH - 22) / 2, g_menu);
+    y += rowH;
+    g_gfx.Line({kPad + 1, y}, {kPad + w - 1, y}, t.cardLine);
+    y += 1;
+    D2D1_RECT_F updates = R(kPad, y, w, rowH);   // the whole row toggles the daily check
+    g_hits.push_back({kUpdates, updates, !upd::Installing()});
+    g_gfx.Text(L"Updates", Font::BodyStrong, R(kPad + 18, y + 13, w - 100, 20), t.text1);
+    g_gfx.Text(upd::Caption(), Font::Caption, R(kPad + 18, y + 34, w - 100, 16), upd::Ready() ? t.accent : t.text2);
+    Switch(kUpdates, switchX, y + (rowH - 22) / 2, upd::On());
     if (upd::Ready())
-        Button(kUpdate, switchX - 14 - ButtonWidth(L"Update", Kind::Primary), y + 12, L"Update", Kind::Primary, !upd::Installing());
-    y += 60;
+        Button(kUpdate, switchX - 14 - ButtonWidth(L"Update", Kind::Primary), y + (rowH - kButtonH) / 2, L"Update", Kind::Primary,
+               !upd::Installing());
+    y += rowH;
     if (g_drives.empty()) return y;
+
+    // The drives: quiet bars, amber only when one is nearly full.
     y += 12;
-    float h = 12 + float(g_drives.size()) * 46 + 2;
+    constexpr float driveH = 62;
+    float h = float(g_drives.size()) * driveH + float(g_drives.size() - 1);
     Card(R(kPad, y, w, h));
-    float ry = y + 14, bx = kPad + 46, bw = w - 46 - 18;
-    for (auto& d : g_drives) {
+    float ry = y, bx = kPad + 18, bw = w - 36;
+    for (size_t i = 0; i < g_drives.size(); i++) {
+        const Drive& d = g_drives[i];
+        if (i) {
+            g_gfx.Line({kPad + 1, ry}, {kPad + w - 1, ry}, t.cardLine);
+            ry += 1;
+        }
         float used = 1 - float(double(d.free) / double(d.total));
-        g_gfx.Text(kGlyphDrive, Font::Icon16, R(kPad + 18, ry + 2, 18, 18), t.text2);
-        g_gfx.Text(d.name, Font::BodyStrong, R(bx, ry, 140, 20), t.text1);
-        g_gfx.Text(Fmt(double(d.free)) + L" free of " + Fmt(double(d.total)), Font::Caption, R(bx, ry + 2, bw, 16), t.text2, Align::Right);
-        g_gfx.Fill(R(bx, ry + 26, bw, 4), t.track, 2);
-        g_gfx.Fill(R(bx, ry + 26, std::max(4.f, bw * used), 4), used > .9f ? t.warn : t.accent, 2);
-        ry += 46;
+        bool low = double(d.free) < double(d.total) * .1;
+        g_gfx.Text(d.name, Font::Body, R(bx, ry + 12, 140, 20), t.text1);
+        g_gfx.Text(Fmt(double(d.free)) + L" free of " + Fmt(double(d.total)), Font::Caption, R(bx, ry + 14, bw, 16), t.text2, Align::Right);
+        g_gfx.Fill(R(bx, ry + 40, bw, 6), D2D1::ColorF(1, 1, 1, .06f), 3);
+        g_gfx.Fill(R(bx, ry + 40, std::max(6.f, bw * used), 6), low ? t.warn : D2D1::ColorF(1, 1, 1, .22f), 3);
+        ry += driveH;
     }
     return y + h;
 }
@@ -407,21 +435,21 @@ float DrawReady(float W) {
     float badgeW = unlocked ? g_gfx.TextWidth(L"Unlocked", Font::BodyStrong) + 40 : 0;   // as Badge sizes itself
     g_gfx.Text(a.name, Font::Subtitle, R(x, y, w - (unlocked ? badgeW + 12 : 0), 28), t.text1);
     if (unlocked) Badge(x + w - badgeW, y + 1, Tone::Good, L"Unlocked");
-    std::wstring parts = a.parts > 1 ? L"  \u00b7  " + Plural(a.parts, L"part", L"parts") : L"";
     if (g_namesHidden)
-        g_gfx.Text(L"Its file names are hidden until you enter the password", Font::Body, R(x, y + 31, w, 20), t.text2);
+        g_gfx.Text(L"Its file names are hidden until you enter the password", Font::Body, R(x, y + 32, w, 20), t.text2);
     else
-        g_gfx.Text(Fmt(double(a.zipBytes)) + L" \u2192 " + Fmt(double(a.unpacked)) + L"  \u00b7  " + Plural(a.files, L"file", L"files") +
-                       parts,
-                   Font::Mono, R(x, y + 32, w, 18), t.text2);
-    y += 66;
+        g_gfx.Text(SizeLine(a), Font::Body, R(x, y + 32, w, 20), t.text2);
+    y += 52 + 16;
 
-    if (locked) {
-        y += (a.badPassword ? Notice(x, y, w, Tone::Bad, L"Wrong password", L"Check it and try again.")
-                            : Notice(x, y, w, Tone::Warn, L"Password protected", L"")) + 10;
-        y += DrawLock(x, y, w) + 16;
+    if (locked) {   // a password is asked for; Extract tests it, and carries on if it works
+        y += DrawLock(x, y, w);
+        if (a.badPassword) {
+            g_gfx.Text(L"That password didn't work. Nothing was changed.", Font::Caption, R(x, y + 8, w, 16), t.danger);
+            y += 8 + 16;
+        }
+        y += 16;
         if (g_namesHidden) {   // no list, no plan: nothing more until it's unlocked
-            Buttons(W - kPad, y, {{kCancel, L"Cancel"}}, Kind::Ghost);
+            Buttons(W - kPad, y, {{kCancel, L"Cancel"}, {kExtract, L"Extract"}}, Kind::Primary, ExtractEnabled());
             return y + kButtonH;
         }
     }
@@ -432,31 +460,36 @@ float DrawReady(float W) {
         for (size_t i = 0; i < std::min<size_t>(a.problems.size(), 3); i++)
             msg += (i ? L"\n" : L"") + Leaf(a.problems[i].name) + L": " + a.problems[i].reason;
         y += Notice(x, y, w, Tone::Bad, a.rar ? L"Can't extract this RAR" : L"Can't extract this zip", msg) + 10;
-    } else if (a.minFree >= int64_t(a.margin)) {
-        y += Notice(x, y, w, Tone::Good, L"Fits on " + vol, L"") + 10;
     } else {
-        y += Notice(x, y, w, Tone::Warn, L"Not enough space",
-                    L"Free up " + Fmt(double(int64_t(a.margin) - a.minFree)) + L" more on " + vol + L".") + 10;
+        // The space row: whether it fits and what it needs, and 
+        bool fits = a.minFree >= int64_t(a.margin);
+        D2D1_COLOR_F tone = fits ? t.accent : t.warn;
+        uint64_t need = a.freeBytes > uint64_t(std::max<int64_t>(a.minFree, 0)) ? a.freeBytes - uint64_t(std::max<int64_t>(a.minFree, 0)) : 0;
+        g_gfx.Text(fits ? kGlyphCheck : kGlyphWarning, Font::Icon12, R(x, y + 4, 14, 14), tone);
+        g_gfx.Text(fits ? L"Fits on " + vol : L"Not enough space", Font::Body, R(x + 20, y, w - 20, 20), fits ? t.text1 : t.warn);
+        g_gfx.Text(fits ? L"uses " + Fmt(double(need)) + L" of " + Fmt(double(a.freeBytes)) + L" free"
+                        : L"Free up " + Fmt(double(int64_t(a.margin) - a.minFree)) + L" more on " + vol,
+                   Font::Caption, R(x, y + 2, w, 16), fits ? t.text2 : t.warn, Align::Right);
+        y += 20 + 12;
     }
     if (!a.lost.empty())
         y += Notice(x, y, w, Tone::Warn, Leaf(a.lost) + L" was lost last time and will be skipped", L"") + 10;
     else if (a.resuming)
-        y += Notice(x, y, w, Tone::Good, L"Continuing where it stopped", L"") + 10;
+        y += Notice(x, y, w, Tone::Good, L"Resuming where it stopped", L"") + 10;
     if (!a.sameVolume)
         y += Notice(x, y, w, Tone::Warn, a.rar ? L"The RAR and the folder are on different drives" : L"The zip and the folder are on different drives",
-                    L"The folder's drive needs room for every file.") + 10;
+                    L"Deleting it won't free space on the folder's drive, so that drive needs room for every file.") + 10;
     if (a.solidRisk)
         y += Notice(x, y, w, Tone::Warn, L"Solid RAR: let it finish",
-                    L"Its parts can only be read from the start, so once the first is deleted, it can't be stopped and resumed. "
-                    L"Pausing is fine.") + 10;
+                    L"It can only be read from the start. Once its first part is deleted, you can pause it, but not stop and resume it.") + 10;
     if (a.punchFiles) {
         std::wstring names;
         for (auto& n : a.punchNames) names += (names.empty() ? L"" : L", ") + Leaf(n);
-        if (a.punchFiles > a.punchNames.size()) names += L"\u2026";
+        if (a.punchFiles > a.punchNames.size()) names += L"…";
         y += Notice(x, y, w, Tone::Warn, Plural(a.punchFiles, L"file is", L"files are") + L" bigger than the free space",
-                    names + L". Their zip data is freed as they extract, so a power cut during one loses that file.") + 10;
+                    names + L". Each is removed from the zip as it extracts, so a power cut during one loses that file.") + 10;
     }
-    y += 6;
+    y += 8;
 
     std::wstring change = L"Change";
     float cw = ButtonWidth(change, Kind::Ghost);
@@ -464,7 +497,7 @@ float DrawReady(float W) {
     float pathW = in.right - in.left - 52 - cw - 24;
     g_gfx.Text(kGlyphFolder, Font::Icon20, R(in.left + 16, in.top + 20, 24, 24), t.text2);
     g_gfx.Text(L"Extract to", Font::Caption, R(in.left + 50, in.top + 12, pathW, 16), t.text3);
-    g_gfx.Text(Compact(a.dest, pathW * .85f), Font::Mono, R(in.left + 50, in.top + 32, pathW, 18), t.text1);
+    g_gfx.Text(FitPath(a.dest, Font::Mono, pathW), Font::Mono, R(in.left + 50, in.top + 32, pathW, 18), t.text1);
     Button(kChange, in.right - 14 - cw, in.top + (in.bottom - in.top - kButtonH) / 2, change, Kind::Ghost);
     y += 72 + 18;
 
@@ -472,65 +505,63 @@ float DrawReady(float W) {
                : a.rar     ? L"The RAR is deleted once it's extracted."
                            : L"The zip is deleted as it extracts.",
                Font::Caption,
-               R(x, y + 10, w - 200, 16), t.text3);
-    Buttons(W - kPad, y, {{kCancel, L"Cancel"}, {kExtract, L"Extract"}}, Kind::Primary, CanExtract());
+               R(x, y + 10, w - 200, 16), t.text2);
+    Buttons(W - kPad, y, {{kCancel, L"Cancel"}, {kExtract, L"Extract"}}, Kind::Primary, ExtractEnabled());
     return y + kButtonH;
 }
 
-// The speed at time `t` on the graph's clock, along a Catmull-Rom curve through the samples.
-double SpeedAt(double t) {
-    size_t n = g_samples.size();
-    double f = (t - g_samples[0].t) / kStep;
-    size_t i = size_t(std::clamp(f, 0.0, double(n - 2)));
-    double u = std::clamp(f - double(i), 0.0, 1.0);
-    double p0 = g_samples[i ? i - 1 : 0].rate, p1 = g_samples[i].rate, p2 = g_samples[i + 1].rate;
-    double p3 = g_samples[std::min(i + 2, n - 1)].rate;
-    double v = .5 * (2 * p1 + (p2 - p0) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u * u + (3 * p1 - p0 - 3 * p2 + p3) * u * u * u);
-    return std::max(v, 0.0);
-}
-
-bool GraphReady() { return g_samples.size() >= 3 && g_clock > kDelay; }
-
-// The last half minute of speed, scrolling like Task Manager's graphs.
+// Speed against progress: the area grows left to right and ends at the current percent, level with the progress bar.
 void SpeedGraph(const D2D1_RECT_F& box) {
     const Theme& t = g_gfx.theme;
     D2D1_RECT_F in = Card(box);
     D2D1_RECT_F r = D2D1::RectF(in.left + 12, in.top + 10, in.right - 12, in.bottom - 10);
-    D2D1_RECT_F plot = D2D1::RectF(r.left, r.top + 24, r.right, r.bottom);   // room for the speed above the curve
-    double tip = g_clock - kDelay;
-    double left = tip - kSpan;   // now is always at the right edge, so the start comes in from the right
-    float px = (r.right - r.left) / float(kSpan);
-    for (int i = 1; i < 4; i++) {
-        float gy = plot.top + (plot.bottom - plot.top) * float(i) / 4;
+    D2D1_RECT_F plot = D2D1::RectF(r.left, r.top + 26, r.right, r.bottom);   // room for the label above the curve
+    for (int i = 1; i < 3; i++) {
+        float gy = plot.top + (plot.bottom - plot.top) * float(i) / 3;
         g_gfx.Line({r.left, gy}, {r.right, gy}, D2D1::ColorF(1, 1, 1, .035f));
     }
-    for (double gt = std::ceil(left / 3) * 3; gt < left + kSpan; gt += 3)   // grid lines move with the curve
-        if (gt > left) g_gfx.Line({r.left + float(gt - left) * px, plot.top}, {r.left + float(gt - left) * px, r.bottom}, D2D1::ColorF(1, 1, 1, .035f));
-    if (!GraphReady() || g_top == 0) {
-        if (!g_paused) g_gfx.Text(L"Measuring speed\u2026", Font::Caption, R(r.left, r.top, r.right - r.left, 16), t.text3);
+    std::wstring speed = L"Speed";
+    g_gfx.Text(speed, Font::Caption, R(r.left, r.top, 60, 16), t.text2);
+    float lx = r.left + g_gfx.TextWidth(speed, Font::Caption) + 8;
+    if (g_trace.size() < 3 || g_top == 0) {
+        if (!g_paused) g_gfx.Text(L"Measuring\u2026", Font::Caption, R(lx, r.top, r.right - lx, 16), t.text3);
+        else g_gfx.Text(L"Paused", Font::Caption, R(lx, r.top, r.right - lx, 16), t.warn);
         return;
     }
-    auto at = [&](double tt, double v) {
-        return D2D1::Point2F(r.left + float(tt - left) * px, plot.bottom - float(std::min(v / g_top, 1.0)) * (plot.bottom - plot.top));
+    double curF = g_prog.bytesTotal ? std::clamp(double(g_prog.bytesDone) / double(g_prog.bytesTotal), 0.0, 1.0) : 0;
+    float width = r.right - r.left;
+    auto at = [&](double f, double v) {
+        return D2D1::Point2F(r.left + float(f) * width, plot.bottom - float(std::min(v / g_top, 1.0)) * (plot.bottom - plot.top));
     };
-    // Points fall on fixed times along the curve, so from one frame to the next they only slide.
     std::vector<D2D1_POINT_2F> pts;
-    double t0 = g_samples[0].t + std::max(0.0, std::floor((left - g_samples[0].t) / kStep)) * kStep;
-    for (int j = 0;; j++) {
-        double tt = t0 + j * kStep / 4;
-        if (tt >= tip) break;
-        pts.push_back(at(tt, SpeedAt(tt)));
-    }
-    D2D1_POINT_2F end = at(tip, SpeedAt(tip));
-    pts.push_back(end);
+    for (auto& tp : g_trace)
+        if (tp.frac < curF) pts.push_back(at(tp.frac, tp.rate));
+    D2D1_POINT_2F end = at(curF, g_trace.back().rate);   // the tip is always at the current percent
+    if (pts.empty() || end.x > pts.back().x + .5f) pts.push_back(end);
+    else end = pts.back();
     D2D1_COLOR_F line = g_paused ? t.warn : t.accent;
-    g_gfx.PushClip(r);
-    g_gfx.Area(plot, pts, line, D2D1::ColorF(line.r, line.g, line.b, .16f));
-    g_gfx.PopClip();
-    g_gfx.Circle(end, 4.5f, t.card);
-    g_gfx.Circle(end, 3, line);
-    if (g_paused) g_gfx.Text(L"Paused", Font::Caption, R(r.left, r.top, r.right - r.left, 16), t.warn);
-    else g_gfx.Text(Fmt(g_shownRate) + L"/s", Font::Caption, R(r.left, r.top, r.right - r.left, 16), t.text1);
+    if (pts.size() >= 2) {
+        g_gfx.PushClip(D2D1::RectF(r.left, r.top, r.right + 6, r.bottom));
+        g_gfx.Area(plot, pts, line, D2D1::ColorF(line.r, line.g, line.b, .16f));
+        g_gfx.PopClip();
+        g_gfx.Circle(end, 4.5f, t.card);
+        g_gfx.Circle(end, 3, line);
+    }
+    if (g_paused) g_gfx.Text(L"Paused", Font::Caption, R(lx, r.top, r.right - lx, 16), t.warn);
+    else g_gfx.Text(Fmt(g_shownRate) + L"/s", Font::Caption, R(lx, r.top, r.right - lx, 16), t.text1);
+}
+
+// The percent in the title and in the heading, so they never disagree: whole numbers, one decimal below 10%,
+// rounded down, and 100% only once everything is done.
+std::wstring PctText(const Progress& p) {
+    double v = p.bytesTotal ? std::clamp(double(p.bytesDone) / double(p.bytesTotal), 0.0, 1.0) * 100 : 0;
+    bool finished = p.total && p.done >= p.total;
+    wchar_t s[16];
+    if (finished) v = 100;
+    else v = std::min(v, 99.9);
+    if (v < 10) swprintf_s(s, L"%.1f%%", std::floor(v * 10) / 10);
+    else swprintf_s(s, L"%.0f%%", std::floor(v));
+    return s;
 }
 
 float DrawRunning(float W) {
@@ -542,29 +573,53 @@ float DrawRunning(float W) {
                      {L" to ", t.text2}, {dest.empty() ? g_a.dest : dest, t.accent}});
     y += 30;
 
-    double shown = p.bytesTotal ? std::clamp(double(p.bytesDone) / double(p.bytesTotal), 0.0, 1.0) * 100 : 0;
-    if (shown >= 99.95 && p.done < p.total) shown = 99.9;
-    wchar_t pct[32];
-    swprintf_s(pct, shown < 10 ? L"%.1f%% complete" : L"%.0f%% complete", shown);
     bool stopping = g_ex.Stopped();
-    g_gfx.Text(stopping ? L"Stopping after this file" : pct, Font::Title, R(x, y, w - 100, 40), t.text1);
+    if (stopping) {
+        g_gfx.Text(L"Stopping after this file", Font::Title, R(x, y, w - 100, 40), t.text1);
+    } else {
+        std::wstring pct = PctText(p);
+        float pw = g_gfx.TextWidth(pct, Font::Title);
+        g_gfx.Text(pct, Font::Title, R(x, y, w - 100, 40), t.text1);
+        g_gfx.Text(L"complete", Font::Title, R(x + pw + 10, y, std::max(w - 100 - pw - 10, 1.f), 40), t.text2);
+    }
     Button(kPause, W - kPad - 2 * kButtonH - 8, y + 2, L"", Kind::Icon, !stopping, g_paused ? kGlyphPlay : kGlyphPause);
     Button(kStop, W - kPad - kButtonH, y + 2, L"", Kind::Icon, !stopping && !p.unstoppable, kGlyphClose);
     y += 50;
 
-    SpeedGraph(R(x, y, w, 150));
-    y += 150 + 14;
+    // One progress bar, and what is extracted, how big the zip is now and what is free.
+    double total = double(std::max<uint64_t>(p.bytesTotal, 1));
+    float doneF = float(std::clamp(double(p.bytesDone) / total, 0.0, 1.0));
+    g_gfx.Fill(R(x, y, w, 8), t.track, 4);
+    if (doneF > 0) g_gfx.Fill(R(x, y, std::max(8.f, w * doneF), 8), t.accent, 4);
+    y += 8 + 10;
+    g_gfx.Text(Fmt(double(p.bytesDone)) + L" extracted \u00b7 " + (g_a.rar ? L"RAR now " : L"zip now ") + Fmt(double(p.zipBytes)) +
+                   L" \u00b7 " + Fmt(double(p.freeBytes)) + L" free on " + VolumeName(),
+               Font::Caption, R(x, y, w, 16), t.text2);
+    y += 16 + 14;
 
-    std::wstring left = g_paused ? L"Paused" : L"Calculating\u2026";
+    SpeedGraph(R(x, y, w, 120));
+    y += 120 + 14;
+
+    std::wstring left = g_paused ? L"Paused" : L"Calculating…";
     if (!g_paused && g_rate > 0 && g_samples.size() > 3)
         left = Words(uint64_t(double(p.bytesTotal - std::min(p.bytesTotal, p.bytesDone)) / g_rate * 1000));
-    std::wstring state = p.verifying ? L"  (checking)" : p.punching ? L"  (freeing as it goes)" : L"";
-    Detail(x, y, w, L"Name:", (p.current.empty() ? L"Starting\u2026" : Leaf(p.current)) + state);
-    Detail(x, y + 24, w, L"Time remaining:", left);
-    Detail(x, y + 48, w, L"Items remaining:", Num(p.total - std::min(p.total, p.done)) + L" (" +
-                                                 Fmt(double(p.bytesTotal - std::min(p.bytesTotal, p.bytesDone))) + L")");
-    Detail(x, y + 72, w, L"Free space:", Fmt(double(p.freeBytes)) + L" on " + VolumeName());
-    return y + 72 + 20;
+    std::wstring state = p.verifying ? L"  (checking)" : p.punching ? L"  (removing from the zip)" : L"";
+    Detail(x, y, w, L"Now", (p.current.empty() ? L"Starting…" : Leaf(p.current)) + state);
+    Detail(x, y + 24, w, L"Time left", left);
+    Detail(x, y + 48, w, L"Files left", Num(g_a.files - std::min(g_a.files, p.done)) + L" (" +
+                                             Fmt(double(p.bytesTotal - std::min(p.bytesTotal, p.bytesDone))) + L")");
+    return y + 48 + 20;
+}
+
+// "Extracted 50 files (2.4 GB) and deleted the zip." with the folder in the mono font on a line of its own.
+float DoneText(float x, float y, float w) {
+    const Theme& t = g_gfx.theme;
+    const Analysis& a = g_a;
+    std::wstring head = L"Extracted " + Plural(a.files, L"file", L"files") + L" (" + Fmt(double(a.unpacked)) + L") and deleted " +
+                        (a.parts > 1 ? L"its parts." : a.rar ? L"the RAR." : L"the zip.");
+    g_gfx.Text(head, Font::Body, R(x, y, w, 20), t.text2);
+    g_gfx.Text(FitPath(a.dest, Font::Mono, w), Font::Mono, R(x, y + 23, w, 18), t.text1);
+    return 42;
 }
 
 float DrawEnd(float W) {
@@ -580,18 +635,18 @@ float DrawEnd(float W) {
             buttons = {{kAnother, L"Extract another"}, {kOpen, L"Open folder"}};
             break;
         case EndKind::Stopped:
-            fg = t.warn; tint = t.warnTint; glyph = kGlyphPause;
+            fg = t.warn; tint = t.warnTint; glyph = kGlyphStop;
             title = L"Stopped";
             buttons = {{kAnother, L"Close"}, {kResume, L"Resume"}};
             break;
         case EndKind::Problem:
             fg = t.danger; tint = t.dangerTint; glyph = kGlyphWarning;
-            title = L"Stopped";
-            buttons = {{kAnother, L"Close"}, {kResume, L"Resume"}};
+            title = g_endTitle.empty() ? L"Couldn't finish extracting" : g_endTitle;
+            buttons = {{kAnother, L"Close"}, {kResume, L"Try again"}};
             break;
         case EndKind::CantOpen:
-            fg = t.danger; tint = t.dangerTint; glyph = kGlyphError;
-            title = L"Can't open this";
+            fg = t.danger; tint = t.dangerTint; glyph = kGlyphClose;
+            title = L"Can't open " + Leaf(g_zipName);
             buttons = {{kAnother, L"Choose another"}, {kRetry, L"Try again"}};
             break;
     }
@@ -599,7 +654,7 @@ float DrawEnd(float W) {
     g_gfx.Circle(c, 22, tint);
     g_gfx.Text(glyph, Font::Icon20, R(c.x - 12, c.y - 11, 24, 24), fg, Align::Center);
     g_gfx.Text(title, Font::Subtitle, R(x + 60, y, w - 60, 28), t.text1);
-    float th = g_gfx.Text(g_endText, Font::Body, R(x + 60, y + 30, w - 60, 200), t.text2, Align::Left, true);
+    float th = g_end == EndKind::Done ? DoneText(x + 60, y + 30, w - 60) : g_gfx.Text(g_endText, Font::Body, R(x + 60, y + 30, w - 60, 200), t.text2, Align::Left, true);
     y = std::max(y + 44, y + 30 + th) + 22;
     Buttons(W - kPad, y, buttons, Kind::Primary);
     return y + kButtonH;
@@ -807,7 +862,7 @@ MenuResult SwitchModernMenu(bool on) {
 void OnMenuSwitched(MenuResult r) {
     g_menuBusy = false;
     g_menu = !MenuPackage().empty();
-    g_menuNote = r == kMenuFailed ? (g_menu ? L"Windows couldn't remove it" : L"Windows couldn't add it") : L"";
+    g_menuNote = r == kMenuFailed ? (g_menu ? L"Windows couldn't remove it. Try again." : L"Windows couldn't add it. Try again.") : L"";
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
@@ -819,7 +874,7 @@ void LoadMenu() {
     if (g_modernMenu) {
         std::wstring package = MenuPackage();
         g_menu = !package.empty();
-        if (g_menu && package.rfind(L"ZeroZip_" ZEROZIP_PACKAGE_VERSION L"_", 0) != 0) g_menuNote = L"Turn it off and on to update it";
+        if (g_menu && package.rfind(L"ZeroZip_" ZEROZIP_PACKAGE_VERSION L"_", 0) != 0) g_menuNote = L"Out of date. Turn it off and on to update.";
         for (const wchar_t* type : kMenuTypes) RegDeleteTreeW(HKEY_CURRENT_USER, MenuKey(type).c_str());   // would show up twice
         return;
     }
@@ -846,6 +901,7 @@ void Go(Screen s) {
     if (s == Screen::Home) {
         LoadDrives();
         g_readSeq++;   // a read still going is no longer wanted
+        g_extractAfterUnlock = false;
         WipePassword();
         g_showPw = false;
         KillTimer(g_hwnd, kAnim);
@@ -862,15 +918,16 @@ void Go(Screen s) {
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
-// "42% Game.zip" while extracting, like a download manager; just the name otherwise.
+// "42% · Game.zip" while extracting, like a download manager; just "ZeroZip" otherwise.
 void SetTitle(const std::wstring& prefix) {
-    std::wstring t = prefix.empty() ? L"ZeroZip" : prefix + L" " + g_a.name;
+    std::wstring t = prefix.empty() ? L"ZeroZip" : prefix + L" · " + g_a.name;
     SetWindowTextW(g_hwnd, t.c_str());
 }
 
-void ShowEnd(EndKind kind, std::wstring text) {
+void ShowEnd(EndKind kind, std::wstring text, std::wstring title = L"") {
     g_end = kind;
     g_endText = std::move(text);
+    g_endTitle = std::move(title);
     SetTitle(L"");
     Go(Screen::End);
 }
@@ -879,6 +936,7 @@ void ShowEnd(EndKind kind, std::wstring text) {
 void Read(std::wstring zip, std::wstring dest, bool same = false) {
     if (g_running) return;
     if (!same) {
+        g_extractAfterUnlock = false;
         WipePassword();
         g_showPw = false;
     }
@@ -898,25 +956,51 @@ void Read(std::wstring zip, std::wstring dest, bool same = false) {
         try {
             r->ok = Analyze(zip, dest, r->a, r->err, *pw);
         } catch (const std::bad_alloc&) {
-            r->err = L"The zip's file list is too large to read.";
+            r->err = L"ZeroZip ran out of memory reading its file list. Close other apps, then try again.";
         } catch (const std::exception&) {
-            r->err = L"The zip couldn't be read.";
+            r->err = L"ZeroZip hit an unexpected error reading its file list. Try again.";
         }
         Wipe(*pw);
+        g_reading--;   // before the result is posted, so the window can start extracting as soon as it gets it
         if (!PostMessageW(g_hwnd, WM_APP_ANALYSIS, 0, (LPARAM)r)) delete r;
-        g_reading--;
     }).detach();
+}
+
+void StartRun();
+
+// The engine's words for a file that failed its check before anything was removed for it:
+// "name": It failed its check, so the zip may be damaged. Nothing was removed for this file.
+// Built from the engine's own phrases, so the two can't drift apart.
+bool DamagedFile(const std::wstring& err, std::wstring& name) {
+    static const std::wstring tail = [] {
+        std::wstring why = kCheckFailedWhy;
+        why[0] = wchar_t(towupper(why[0]));
+        return L"\": " + why + L". " + kNothingRemoved;
+    }();
+    if (err.size() <= tail.size() + 1 || err[0] != L'"' || err.compare(err.size() - tail.size(), tail.size(), tail) != 0) return false;
+    name = err.substr(1, err.size() - tail.size() - 1);
+    return true;
+}
+
+// The engine can't tell a file that isn't a zip from one whose end is missing: both come back as one message.
+std::wstring CantOpenText(const std::wstring& err) {
+    if (err.find(L"doesn't look like a zip file, or its end is missing") != std::wstring::npos)
+        return L"It isn't a zip, or its end is missing. If it's still downloading, wait for it to finish and try again.";
+    return err;
 }
 
 void OnAnalysis(AnalysisResult* r) {
     // Only the latest request counts, and never while a run is going.
     if (!g_running && r->seq == g_readSeq && g_screen == Screen::Reading) {
         KillTimer(g_hwnd, kAnim);
+        bool carryOn = g_extractAfterUnlock;   // Extract was pressed on the password: if it works, extract now
+        g_extractAfterUnlock = false;
         if (r->ok) {
             g_a = std::move(r->a);
             g_namesHidden = false;
             if (g_a.badPassword) WipePassword();   // start the next try empty
             Go(Screen::Ready);
+            if (carryOn && g_a.encrypted && g_a.passwordOk && CanExtract()) StartRun();
         } else if (r->a.namesHidden) {   // a RAR with hidden file names: all there is to show is the password prompt
             g_a = std::move(r->a);
             if (g_a.name.empty()) g_a.name = g_zipName;
@@ -926,7 +1010,7 @@ void OnAnalysis(AnalysisResult* r) {
             if (g_a.badPassword) WipePassword();
             Go(Screen::Ready);
         } else {
-            ShowEnd(EndKind::CantOpen, r->err);
+            ShowEnd(EndKind::CantOpen, CantOpenText(r->err));
         }
     }
     delete r;
@@ -955,26 +1039,37 @@ void Pull() {
             if (g_samples.size() == 1) g_samples[0].rate = avg;   // start level, not with a climb from nothing
             g_rate = g_rate == 0 ? avg : g_rate + (avg - g_rate) * (1 - std::exp(-kStep / 3));
             g_samples.push_back(next);
-            while (g_samples.size() > 8 && g_samples[1].t < g_clock - kDelay - kSpan - kStep) g_samples.pop_front();
-            if (GraphReady()) g_shownRate = SpeedAt(g_clock - kDelay);
+            while (g_samples.size() > 8) g_samples.pop_front();
+            // The graph's own speed is smoothed a little more, so a single spike doesn't dominate it.
+            double frac = double(next.bytes) / double(g_prog.bytesTotal);
+            if (g_trace.empty()) g_trace.push_back({0, avg});
+            double last = g_trace.back().rate;
+            g_shownRate = g_trace.size() == 1 ? avg : last + (avg - last) * (1 - std::exp(-kStep / 1.5));
+            if (frac > g_trace.back().frac) g_trace.push_back({frac, g_shownRate});
+            else g_trace.back().rate = g_shownRate;
+            if (g_trace.size() > 600) {   // a long job: keep every other point
+                std::vector<TracePoint> thin;
+                for (size_t i = 0; i < g_trace.size(); i += 2) thin.push_back(g_trace[i]);
+                if ((g_trace.size() - 1) % 2) thin.push_back(g_trace.back());
+                g_trace.swap(thin);
+            }
         }
     }
     if (g_prog.bytesTotal) {
-        int pct = int(double(g_prog.bytesDone) * 100 / double(g_prog.bytesTotal));
-        if (g_paused ? g_titlePct != -2 : pct != g_titlePct) {   // only when it changes; this runs every frame
-            g_titlePct = g_paused ? -2 : pct;
+        std::wstring label = g_paused ? L"Paused" : PctText(g_prog);   // the same text as the heading
+        if (label != g_titleLabel) {   // only when it changes; this runs every frame
+            g_titleLabel = label;
             SetTaskbar(g_paused ? TBPF_PAUSED : TBPF_NORMAL, g_prog.bytesDone, g_prog.bytesTotal);
-            SetTitle(g_paused ? L"Paused" : std::to_wstring(pct) + L"%");   // e.g. "42% Game.zip"
+            SetTitle(label);   // e.g. "42% · Game.zip"
         }
     }
 }
 
-// The graph's height follows the highest speed on screen: it makes room quickly and settles back slowly.
+// The graph's height follows the highest speed so far: it makes room quickly and settles back slowly.
 void Animate() {
-    if (!GraphReady()) return;
-    double tip = g_clock - kDelay, peak = SpeedAt(tip);
-    for (auto& p : g_samples)
-        if (p.t >= tip - kSpan && p.t <= tip) peak = std::max(peak, p.rate);
+    if (g_trace.size() < 3) return;
+    double peak = 0;
+    for (auto& p : g_trace) peak = std::max(peak, p.rate);
     double want = std::max(peak * 1.25, 1048576.0);
     if (g_top == 0) g_top = want;
     else g_top += (want - g_top) * (want > g_top ? .1 : .015);
@@ -987,16 +1082,17 @@ void StartRun() {
     g_paused = false;
     g_prog = Progress();
     g_samples.clear();
+    g_trace.clear();
     g_clock = g_rate = g_shownRate = g_top = 0;
     g_clockAt = 0;
-    g_titlePct = -1;
+    g_titleLabel.clear();
     {
         std::lock_guard<std::mutex> l(g_mu);
         g_shared = Progress();
     }
     g_ex.Reset();
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);   // don't let the PC sleep mid-run
-    ShutdownBlockReasonCreate(g_hwnd, L"ZeroZip is extracting a zip");
+    ShutdownBlockReasonCreate(g_hwnd, L"ZeroZip is extracting files");
     SetTimer(g_hwnd, kTick, 33, nullptr);   // 30 fps while extracting
     Go(Screen::Running);
     std::wstring zip = g_a.zip, dest = g_a.dest;
@@ -1012,9 +1108,9 @@ void StartRun() {
                 [](const std::wstring&, uint64_t, FileResult) {},
                 r->err, *pw);
         } catch (const std::bad_alloc&) {
-            r->err = L"ZeroZip ran out of memory. Everything done so far is kept; open it again to resume.";
+            r->err = L"ZeroZip ran out of memory. Everything extracted so far is kept. Close other apps, then try again.";
         } catch (const std::exception&) {
-            r->err = L"Something went wrong. Everything done so far is kept; open it again to resume.";
+            r->err = L"ZeroZip hit an unexpected error. Everything extracted so far is kept, so you can try again.";
         }
         Wipe(*pw);
         r->stopped = !r->ok && r->err.empty();
@@ -1034,18 +1130,52 @@ void OnDone(RunResult* r) {
     SetTaskbar(r->ok || r->stopped ? TBPF_NOPROGRESS : TBPF_ERROR, 1, 1);
     if (r->ok) {
         WipePassword();
-        ShowEnd(EndKind::Done, L"Extracted to " + Compact(g_a.dest, 290));
+        ShowEnd(EndKind::Done, L"");
     } else if (r->stopped) {
-        ShowEnd(EndKind::Stopped, L"Open it again any time to continue.");
+        std::wstring left = g_a.parts > 1 ? L"its parts" : g_a.rar ? L"the RAR" : L"the zip";
+        size_t total = g_a.files, out = std::min(g_prog.done, total);   // the engine's count has the folders in it too
+        ShowEnd(EndKind::Stopped, L"Extracted " + Num(out) + L" of " + Plural(total, L"file", L"files") + L". The rest " +
+                                      (total - out == 1 ? L"is" : L"are") + L" still in " + left +
+                                      L": resume now, or open it again later.");
     } else {
         FlashWindow(g_hwnd, TRUE);
-        ShowEnd(EndKind::Problem, r->err);
+        std::wstring name;
+        if (DamagedFile(r->err, name))
+            ShowEnd(EndKind::Problem,
+                    L"\"" + name + L"\" failed its check, so the zip may be damaged. That file is still in the zip, and nothing else was lost. "
+                    L"If it fails again, get a fresh copy of the zip.",
+                    L"Damaged file");
+        else if (r->err.rfind(kEmptyZipKept, 0) == 0)
+            ShowEnd(EndKind::Problem, r->err, L"Extracted, but the zip is still there");
+        else
+            ShowEnd(EndKind::Problem, r->err);
     }
     delete r;
     if (g_closing) DestroyWindow(g_hwnd);
 }
 
 // ---- dialogs ---------------------------------------------------------------------------
+
+// The close prompt: a task dialog whose buttons name what they do. "Keep extracting" is the default and
+// closes the prompt; `stop` is the other button (none: just "Keep extracting"). True if it was chosen.
+bool AskClose(HWND owner, const wchar_t* text, const wchar_t* stop) {
+    enum { kStopId = 1001, kKeepId = 1002 };
+    const TASKDIALOG_BUTTON buttons[] = {{kStopId, stop ? stop : L""}, {kKeepId, L"Keep extracting"}};
+    TASKDIALOGCONFIG cfg = {};
+    cfg.cbSize = sizeof(cfg);
+    cfg.hwndParent = owner;
+    cfg.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW;
+    cfg.dwCommonButtons = 0;
+    cfg.pszWindowTitle = L"ZeroZip";
+    cfg.pszMainIcon = TD_WARNING_ICON;
+    cfg.pszContent = text;
+    cfg.pButtons = stop ? buttons : buttons + 1;
+    cfg.cButtons = stop ? 2 : 1;
+    cfg.nDefaultButton = kKeepId;
+    int pressed = kKeepId;
+    if (FAILED(TaskDialogIndirect(&cfg, &pressed, nullptr, nullptr))) return false;
+    return pressed == kStopId;
+}
 
 std::wstring Pick(bool folder, const std::wstring& start) {
     Microsoft::WRL::ComPtr<IFileOpenDialog> d;
@@ -1063,7 +1193,7 @@ std::wstring Pick(bool folder, const std::wstring& start) {
         Microsoft::WRL::ComPtr<IShellItem> at;
         if (!dir.empty() && SUCCEEDED(SHCreateItemFromParsingName(dir.c_str(), nullptr, IID_PPV_ARGS(&at)))) d->SetFolder(at.Get());
     } else {
-        COMDLG_FILTERSPEC spec[] = {{L"Zip and RAR archives", L"*.zip;*.z01;*.001;*.rar"}, {L"All files", L"*.*"}};
+        COMDLG_FILTERSPEC spec[] = {{L"Zips and RARs", L"*.zip;*.z01;*.001;*.rar"}, {L"All files", L"*.*"}};
         d->SetFileTypes(2, spec);
         d->SetTitle(L"Choose a zip or RAR to extract");
     }
@@ -1093,12 +1223,19 @@ void Click(int id) {
             break;
         }
         case kExtract:
-            if (CanExtract()) StartRun();
+            if (Locked()) {   // test the password; if it works and the plan was in view, go straight on to extracting
+                if (ExtractEnabled()) {
+                    g_extractAfterUnlock = !g_namesHidden;
+                    Read(g_a.zip, g_a.dest, true);
+                }
+            } else if (CanExtract()) {
+                StartRun();
+            }
             break;
         case kPause:
             g_paused = !g_paused;
             g_ex.Pause(g_paused);
-            g_titlePct = -1;
+            g_titleLabel.clear();
             Pull();
             break;
         case kStop:   // nothing is lost by stopping, so it doesn't ask
@@ -1115,9 +1252,6 @@ void Click(int id) {
         case kReveal:
             g_showPw = !g_showPw;
             if (!g_keyboard) g_focus = kPassword;   // a click on it leaves you typing
-            break;
-        case kUnlock:
-            if (Locked() && !g_password.empty()) Read(g_a.zip, g_a.dest, true);
             break;
         case kUpdates: upd::SetOn(!upd::On()); break;
         case kUpdate:
@@ -1148,7 +1282,7 @@ int HitAt(LPARAM lp) {
 // so it takes a click or an explicit Tab to it.
 int DefaultButton() {
     for (auto& h : g_hits)
-        if (h.enabled && (h.id == kBrowse || h.id == kOpen || h.id == kResume || h.id == kRetry || h.id == kUnlock)) return h.id;
+        if (h.enabled && (h.id == kBrowse || h.id == kOpen || h.id == kResume || h.id == kRetry)) return h.id;
     return kNone;
 }
 
@@ -1269,7 +1403,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (!repeat) PastePassword();
                     edited = true;
                 } else if (wp == VK_RETURN) {
-                    if (!repeat) Click(kUnlock);
+                    if (!repeat) Click(kExtract);
                     return 0;
                 } else if (wp == VK_SPACE) {
                     return 0;
@@ -1352,17 +1486,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_running) {
                 if (g_closing) return 0;
                 if (g_prog.unstoppable) {
-                    MessageBoxW(hwnd,
-                                L"This solid RAR can't be stopped partway now: its first part is gone, and the rest can only be "
-                                L"read after it. Let it finish, or pause it.",
-                                L"ZeroZip", MB_OK | MB_ICONWARNING);
+                    AskClose(hwnd,
+                             L"This solid RAR can't be stopped now. Its first part is deleted, and the rest can only be read after it. "
+                             L"Let it finish, or pause it.",
+                             nullptr);
                     return 0;
                 }
-                int r = MessageBoxW(hwnd,
-                                    L"ZeroZip is still extracting.\n\nStop and close? Everything done so far is kept, "
-                                    L"and opening it again picks up where it stopped.",
-                                    L"ZeroZip", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
-                if (r != IDOK) return 0;
+                if (!AskClose(hwnd,
+                              L"ZeroZip is still extracting.\n\nEverything extracted so far is kept. Open it again to resume.",
+                              L"Stop and close"))
+                    return 0;
                 // The window closes once the run has stopped; a file being freed as it
                 // goes is finished first, which can take a while.
                 g_closing = true;

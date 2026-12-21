@@ -147,6 +147,7 @@ IDWriteTextFormat* Gfx::Format(Font f) {
         case Font::Subtitle: s = {&sans_, 20, 500}; break;
         case Font::Title: s = {&sans_, 30, 500}; break;
         case Font::Mono: s = {&mono_, 12.5f, 400}; break;
+        case Font::Icon12: s = {&icons_, 12, 400}; break;
         case Font::Icon16: s = {&icons_, 16, 400}; break;
         case Font::Icon20: s = {&icons_, 20, 400}; break;
         case Font::Icon28: s = {&icons_, 28, 400}; break;

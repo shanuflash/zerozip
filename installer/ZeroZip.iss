@@ -260,7 +260,7 @@ begin
   if not Done then
   begin
     Log('--add-menu failed, code ' + IntToStr(Code));
-    SuppressibleMsgBox('Setup could not add ZeroZip to the right-click menu. You can turn it on from the first screen of ZeroZip.',
+    SuppressibleMsgBox('Setup couldn''t add ZeroZip to the right-click menu. Turn it on later with the Right-click menu switch in ZeroZip.',
       mbInformation, MB_OK, IDOK);
   end;
 end;
