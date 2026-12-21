@@ -3,3 +3,10 @@ ZeroZip.exe
 *.obj
 *.res
 __pycache__/
+
+# release signing keys never go in the repo
+*.p8
+*.pem
+*.key
+release-key*
+.zerozip/
