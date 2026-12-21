@@ -79,7 +79,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
 WizardSelectTasks=Ready to install
-SelectTasksDesc=ZeroZip {#AppVersion} goes to Program Files.
+SelectTasksDesc=ZeroZip {#AppVersion}
 SelectTasksLabel2=Click Install to start.
 
 [Tasks]
