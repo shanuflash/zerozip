@@ -28,8 +28,8 @@ int wmain(int argc, wchar_t** argv) {
     if (mode == L"plan") {
         Analysis a;
         if (!Analyze(zip, dest, a, err, password)) {
-            printf("error: %s\nencrypted=%d passwordOk=%d badPassword=%d name=%s\n", U8(err).c_str(), a.encrypted,
-                   a.passwordOk, a.badPassword, U8(a.name).c_str());
+            printf("error: %s\nencrypted=%d passwordOk=%d badPassword=%d name=%s namesHidden=%d\n", U8(err).c_str(),
+                   a.encrypted, a.passwordOk, a.badPassword, U8(a.name).c_str(), a.namesHidden);
             return 1;
         }
         printf("dest=%s\nfiles=%zu dirs=%zu present=%zu unpacked=%llu toWrite=%llu\n", U8(a.dest).c_str(), a.files,

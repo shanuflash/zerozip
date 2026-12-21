@@ -124,6 +124,7 @@ void Cipher::Reset() {
     streamPos_ = 0;
     counter_ = 1;
     kind_ = 0;
+    failed_ = false;
 }
 
 Open Cipher::OpenZipCrypto(Password& pw, const uint8_t* header, uint8_t check) {
@@ -199,9 +200,20 @@ void Cipher::Refill() {
         counter_++;
     }
     ULONG got = 0;
-    if (BCryptEncrypt(aesKey_, stream_.data(), kBatch, nullptr, nullptr, 0, stream_.data(), kBatch, &got, 0) < 0)
-        memset(stream_.data(), 0, kBatch);   // can't happen with a good key; the check then fails
+    if (BCryptEncrypt(aesKey_, stream_.data(), kBatch, nullptr, nullptr, 0, stream_.data(), kBatch, &got, 0) < 0) {
+        memset(stream_.data(), 0, kBatch);   // can't happen with a good key; Finish() then fails
+        failed_ = true;
+    }
     streamPos_ = 0;
+}
+
+void Cipher::Authenticate(const uint8_t* p, size_t n) {
+    if (kind_ != 2) return;
+    for (size_t at = 0; at < n;) {
+        ULONG part = ULONG(std::min<size_t>(n - at, 1u << 30));
+        if (BCryptHashData(hash_, const_cast<uint8_t*>(p) + at, part, 0) < 0) failed_ = true;
+        at += part;
+    }
 }
 
 void Cipher::Decrypt(uint8_t* p, size_t n) {
@@ -210,11 +222,7 @@ void Cipher::Decrypt(uint8_t* p, size_t n) {
         return;
     }
     if (kind_ != 2) return;
-    for (size_t at = 0; at < n;) {   // the code covers the ciphertext, so it goes first
-        ULONG part = ULONG(std::min<size_t>(n - at, 1u << 30));
-        BCryptHashData(hash_, p + at, part, 0);
-        at += part;
-    }
+    Authenticate(p, n);   // the code covers the ciphertext, so it goes first
     while (n) {
         if (streamPos_ >= stream_.size()) Refill();
         size_t take = std::min(n, stream_.size() - streamPos_);
@@ -229,7 +237,7 @@ void Cipher::Decrypt(uint8_t* p, size_t n) {
 bool Cipher::Finish(const uint8_t* mac) {
     if (kind_ != 2) return false;
     uint8_t full[20];
-    bool ok = BCryptFinishHash(hash_, full, sizeof full, 0) >= 0 && memcmp(full, mac, kAesMac) == 0;
+    bool ok = BCryptFinishHash(hash_, full, sizeof full, 0) >= 0 && memcmp(full, mac, kAesMac) == 0 && !failed_;
     Wipe(full, sizeof full);
     return ok;
 }

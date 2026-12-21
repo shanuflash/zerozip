@@ -73,6 +73,7 @@ struct Analysis {
     std::vector<std::wstring> punchNames;
     std::wstring lost;            // a file a previous run lost partway through; it is skipped
     bool encrypted = false;       // a password is needed: some files are encrypted, or a RAR's names are
+    bool namesHidden = false;     // a RAR whose file names are encrypted: Analyze fails, and only this tells it from a real error
     bool passwordOk = false;      // the password given was checked and works
     bool badPassword = false;     // a password was given and it's wrong
 };
@@ -99,8 +100,8 @@ std::wstring ArchiveName(const std::wstring& path);
 //
 // Encrypted files with no password still give a full plan, with `encrypted` set. With a
 // password, `passwordOk` or `badPassword` says whether it works. A RAR whose file names
-// are encrypted can't be listed without it: that returns false with `encrypted` set (and
-// `badPassword` if one was given), and `name` filled in.
+// are encrypted can't be listed without it: that returns false with `encrypted` and `namesHidden`
+// set (and `badPassword` if one was given), and `name` filled in. Any other false is a real error.
 bool Analyze(const std::wstring& zip, const std::wstring& dest, Analysis& a, std::wstring& err,
              const std::wstring& password = L"");
 

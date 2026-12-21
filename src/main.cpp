@@ -16,6 +16,7 @@
 #include <cmath>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <new>
 #include <mutex>
 #include <string>
@@ -878,16 +879,18 @@ void Read(std::wstring zip, std::wstring dest, bool same = false) {
     SetTimer(g_hwnd, kAnim, 33, nullptr);
     Go(Screen::Reading);
     g_reading++;
-    std::thread([zip, dest, seq, pw = g_password]() mutable {
+    // The thread's copy of the password lives on the heap from the start, so no copy is left on this
+    // thread's stack (a short one would sit inline in a std::wstring), and it is wiped when done.
+    std::thread([zip, dest, seq, pw = std::make_shared<std::wstring>(g_password)]() {
         auto* r = new AnalysisResult{seq, false, {}, {}};
         try {
-            r->ok = Analyze(zip, dest, r->a, r->err, pw);
+            r->ok = Analyze(zip, dest, r->a, r->err, *pw);
         } catch (const std::bad_alloc&) {
             r->err = L"The zip's file list is too large to read.";
         } catch (const std::exception&) {
             r->err = L"The zip couldn't be read.";
         }
-        Wipe(pw);
+        Wipe(*pw);
         if (!PostMessageW(g_hwnd, WM_APP_ANALYSIS, 0, (LPARAM)r)) delete r;
         g_reading--;
     }).detach();
@@ -902,7 +905,7 @@ void OnAnalysis(AnalysisResult* r) {
             g_namesHidden = false;
             if (g_a.badPassword) WipePassword();   // start the next try empty
             Go(Screen::Ready);
-        } else if (r->a.encrypted) {   // a RAR with hidden file names: all there is to show is the password prompt
+        } else if (r->a.namesHidden) {   // a RAR with hidden file names: all there is to show is the password prompt
             g_a = std::move(r->a);
             if (g_a.name.empty()) g_a.name = g_zipName;
             g_a.zip = g_zip;
@@ -984,7 +987,7 @@ void StartRun() {
     SetTimer(g_hwnd, kTick, 33, nullptr);   // 30 fps while extracting
     Go(Screen::Running);
     std::wstring zip = g_a.zip, dest = g_a.dest;
-    g_worker = std::thread([zip, dest, pw = g_password]() mutable {
+    g_worker = std::thread([zip, dest, pw = std::make_shared<std::wstring>(g_password)]() {   // heap copy, wiped below: see Read
         auto* r = new RunResult{false, false, {}};
         try {
             r->ok = g_ex.Run(
@@ -994,13 +997,13 @@ void StartRun() {
                     g_shared = p;
                 },
                 [](const std::wstring&, uint64_t, FileResult) {},
-                r->err, pw);
+                r->err, *pw);
         } catch (const std::bad_alloc&) {
             r->err = L"ZeroZip ran out of memory. Everything done so far is kept; open it again to resume.";
         } catch (const std::exception&) {
             r->err = L"Something went wrong. Everything done so far is kept; open it again to resume.";
         }
-        Wipe(pw);
+        Wipe(*pw);
         r->stopped = !r->ok && r->err.empty();
         if (!PostMessageW(g_hwnd, WM_APP_DONE, 0, (LPARAM)r)) delete r;
     });

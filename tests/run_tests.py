@@ -120,18 +120,47 @@ class ZipCryptoStream:
         k[1] = ((k[1] + (k[0] & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
         k[2] = self.crc(k[2], k[1] >> 24)
 
+    def ks(self):
+        t = (self.k[2] | 2) & 0xFFFF
+        return ((t * (t ^ 1)) >> 8) & 0xFF
+
     def encrypt(self, data):
         out = bytearray()
         for p in data:
-            t = (self.k[2] | 2) & 0xFFFF
-            out.append(p ^ (((t * (t ^ 1)) >> 8) & 0xFF))
+            out.append(p ^ self.ks())
             self.step(p)
         return bytes(out)
 
+    def decrypt(self, data):
+        out = bytearray()
+        for c in data:
+            p = c ^ self.ks()
+            self.step(p)
+            out.append(p)
+        return bytes(out)
 
-def write_zipcrypto_zip(path, entries, password, seed=1):
+
+def lucky_header(password, wrong, check, rnd):
+    """A 12-byte encryption header that decrypts to a last byte of `check` under `password` and also under
+    `wrong`, so `wrong` passes the entry's check byte (1 in 256 would anyway). Returns the header and the
+    stream for `password`, ready to encrypt the entry's data."""
+    while True:
+        right, other, head = ZipCryptoStream(password), ZipCryptoStream(wrong), bytearray()
+        for _ in range(11):
+            c = rnd.randrange(256)
+            head.append(c)
+            right.step(c ^ right.ks())
+            other.step(c ^ other.ks())
+        if right.ks() == other.ks():
+            head.append(check ^ right.ks())
+            right.step(check)
+            return bytes(head), right
+
+
+def write_zipcrypto_zip(path, entries, password, seed=1, wrong=None):
     """entries: (name, data or None for a folder, method 0 or 8, data_descriptor). With a data
-    descriptor (flag bit 3) the check byte in the header is the high byte of the time, not the CRC."""
+    descriptor (flag bit 3) the check byte in the header is the high byte of the time, not the CRC.
+    With `wrong` (a password, as bytes), every header is made so that `wrong` gets through its check byte too."""
     tm, dt = dos_time()
     rnd = random.Random(seed)
     cd = b""
@@ -146,8 +175,12 @@ def write_zipcrypto_zip(path, entries, password, seed=1):
                 crypt = comp
             else:
                 flags |= 1 | (8 if desc else 0)
-                head = rnd.randbytes(11) + bytes([(tm >> 8) & 0xFF if desc else crc >> 24])
-                crypt = ZipCryptoStream(password).encrypt(head + comp)
+                check = (tm >> 8) & 0xFF if desc else crc >> 24
+                if wrong is None:
+                    crypt = ZipCryptoStream(password).encrypt(rnd.randbytes(11) + bytes([check]) + comp)
+                else:
+                    head, stream = lucky_header(password, wrong, check, rnd)
+                    crypt = head + stream.encrypt(comp)
             off = f.tell()
             f.write(struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, flags, method, tm, dt, 0 if desc else crc,
                                 0 if desc else len(crypt), 0 if desc else len(data), len(raw), 0))
@@ -304,6 +337,12 @@ def allocated(path):
     high = ctypes.c_uint32(0)
     low = f(ctypes.c_wchar_p(path), ctypes.byref(high))
     return (high.value << 32) | low
+
+
+def is_sparse(path):
+    """Whether the file has been marked sparse, which hole-punch mode does to a zip before it frees anything
+    (the files these tests use are too small to have any of their zip data actually freed)."""
+    return bool(ctypes.windll.kernel32.GetFileAttributesW(ctypes.c_wchar_p(path)) & 0x200)
 
 
 def expect_tree(dest, expected):
@@ -895,12 +934,141 @@ def main():
         shutil.rmtree(psrc, ignore_errors=True)
         shutil.rmtree(d, ignore_errors=True)
 
+        # An encrypted file that is lost partway through hole-punching: its encryption header must survive,
+        # or every password looks wrong when the run is resumed. The big file's data starts on a 64 KB
+        # boundary (the small file ahead of it is sized for that), where punching would begin if it weren't
+        # told to start after the header.
+        lsrc = os.path.join(work, "aes-lost-src")
+        os.makedirs(os.path.join(lsrc, "Game"))
+        lhuge = noise(100 << 20, 48)
+        open(os.path.join(lsrc, "Game", "zz-huge.bin"), "wb").write(lhuge)
+        lsmall_len, lsmall, z, data_at = 100000, None, None, 1
+        for _ in range(3):
+            lsmall = blob(lsmall_len, 49)
+            open(os.path.join(lsrc, "Game", "small.txt"), "wb").write(lsmall)
+            z = make_winrar_zip("wr-aes-lost.zip", lsrc, "-m0")
+            with zipfile.ZipFile(z) as zf:
+                info = max(zf.infolist(), key=lambda i: i.header_offset)
+            assert info.filename.endswith("zz-huge.bin")
+            with open(z, "rb") as f:
+                f.seek(info.header_offset + 26)
+                nlen, elen = struct.unpack("<HH", f.read(4))
+            data_at = info.header_offset + 30 + nlen + elen
+            if data_at % 65536 == 0:
+                break
+            lsmall_len += -data_at % 65536
+        assert data_at % 65536 == 0, "couldn't line the big file's data up on a 64 KB boundary"
+        with open(z, "r+b") as f:
+            f.seek(data_at)
+            header = f.read(18)   # AES-256: 16 bytes of salt and the 2-byte verifier
+            f.seek(data_at + (5 << 20))
+            b = f.read(1)
+            f.seek(-1, 1)
+            f.write(bytes([b[0] ^ 1]))   # damaged well before the end, so it only fails once data has been freed
+        size = os.path.getsize(z)
+        d = os.path.join(work, "wr-aes-out4")
+        penv = pw_env(secret, 1 << 20)
+        code, out = run("run", z, d, env=penv)
+        assert code == 1 and "was lost" in out and os.path.exists(z + ".zerozip-lost"), out
+        assert allocated(z) < size - (32 << 20), "no zip data was freed, so this didn't test a punched file"
+        with open(z, "rb") as f:
+            f.seek(data_at)
+            assert f.read(18) == header, "the lost file's encryption header was freed"
+        code, out = run("plan", z, d, env=penv)
+        assert "resuming=1" in out and "lost=Game/zz-huge.bin" in out and "encrypted=1 passwordOk=1 badPassword=0" in out, out
+        code, out = run("plan", z, d, env=pw_env("nope", 1 << 20))
+        assert "encrypted=1 passwordOk=0 badPassword=1" in out, out   # the other file's header still tells a wrong one
+        code, out = run("run", z, d, env=penv)
+        assert code == 0 and "lost  Game/zz-huge.bin" in out and "wrote Game/small.txt" in out, out
+        expect_tree(d, {"Game/small.txt": lsmall})
+        assert not os.path.exists(z) and not os.path.exists(z + ".zerozip-lost")
+        ok("AES zip with a lost hole-punched file resumes with the right password and skips the lost file")
+        shutil.rmtree(lsrc, ignore_errors=True)
+        shutil.rmtree(d, ignore_errors=True)
+
     # hole-punch mode on a ZipCrypto zip: the smallest file is decrypted and checked before any is freed
     z = os.path.join(work, "zc-punch.zip")   # the biggest file is last, so a run starts on it
     write_zipcrypto_zip(z, [e for e in zc_entries if e[0] != "Sec/notes.txt"] + [e for e in zc_entries if e[0] == "Sec/notes.txt"],
                         secret.encode())
     zip_password_flow(z, os.path.join(work, "zc-out-p"), zc_files, secret, "nope", env_extra=40000)
     ok("hole-punch mode on a ZipCrypto zip")
+
+    # "nope" fails every entry's header check, so the full test of a password is never reached above. This
+    # wrong password gets through the check byte of every entry (the zips are built so it does): only a whole
+    # entry decrypted and checked can catch it, and a run must never free any zip data before that.
+    lucky = "Wr0ng-but-lucky"
+
+    def lucky_env(punch_over, max_test=None, password=lucky):
+        env = pw_env(password, punch_over)
+        if max_test:
+            env["ZEROZIP_TEST_MAX_TEST"] = str(max_test)
+        return env
+
+    def dest_files(d):
+        return [n for _, _, fs in os.walk(d) for n in fs] if os.path.isdir(d) else []
+
+    z = os.path.join(work, "zc-lucky.zip")   # the biggest file is last, so a run starts on it
+    write_zipcrypto_zip(z, [e for e in zc_entries if e[0] != "Sec/notes.txt"] + [e for e in zc_entries if e[0] == "Sec/notes.txt"],
+                        secret.encode(), wrong=lucky.encode())
+    d = os.path.join(work, "zc-lucky-out")
+    before = snap(z)
+    code, out = run("plan", z, d, env=lucky_env(40000))
+    assert code == 0 and "punchFiles=2" in out and "encrypted=1 passwordOk=0 badPassword=1" in out, out   # (a)
+    code, out = run("run", z, d, env=lucky_env(40000))
+    assert code == 1 and "The password is wrong." in out, out
+    assert os.path.exists(z + ".zerozip"), "the wrong password was meant to pass the header checks: " + out   # a run got past them
+    assert snap(z) == before and not dest_files(d), out   # (b)
+    code, out = run("run", z, d, env=pw_env(secret, 40000))
+    assert code == 0 and out.strip().endswith("done"), out
+    expect_tree(d, zc_files)
+    ok("ZipCrypto: a wrong password that passes every check byte is caught by the full test, in the plan and before punching")
+
+    # With no entry small enough to test, ZipCrypto's check byte alone must not let anything be freed, and
+    # an empty entry passing its CRC (of nothing) is not a test either. The empty one is last in the zip, so
+    # it is done first, and then the big one comes with the wrong password and nothing was proved.
+    lz_files = {"Lk/big.bin": noise(50000, 62), "Lk/empty.dat": b""}
+    z = os.path.join(work, "zc-lucky-empty.zip")
+    write_zipcrypto_zip(z, [("Lk/big.bin", lz_files["Lk/big.bin"], 0, False), ("Lk/empty.dat", b"", 0, False)], secret.encode(),
+                        wrong=lucky.encode())
+    with zipfile.ZipFile(z) as zf:
+        cut = zf.getinfo("Lk/empty.dat").header_offset   # the zip is cut back to here once the empty file is done
+    original = open(z, "rb").read()
+    d = os.path.join(work, "zc-lucky-empty-out")
+    env = lucky_env(40000, max_test=1000)
+    code, out = run("plan", z, d, env=env)
+    assert code == 0 and "punchFiles=0" in out, out
+    code, out = run("run", z, d, env=env)
+    assert code == 1 and "Nothing was removed" in out and "wrote Lk/empty.dat" in out, out
+    assert os.path.getsize(z) == cut and open(z, "rb").read() == original[:cut], "zip data was freed on a wrong password"
+    assert not is_sparse(z), "the zip was put into hole-punch mode with nothing proving the password"
+    assert not [n for n in dest_files(d) if n != "empty.dat"], out
+    code, out = run("run", z, d, env=pw_env(secret, 40000))
+    assert code == 0 and out.strip().endswith("done"), out
+    expect_tree(d, lz_files)
+    ok("ZipCrypto: an empty entry passing its CRC doesn't unlock hole-punching for the entries after it")
+
+    # AES with no entry small enough to test (ZEROZIP_TEST_MAX_TEST is tiny): a file is freed only after its
+    # authentication code has been checked in a read-only pass. A flipped bit stands in for a wrong password
+    # that got past the 2-byte verifier, which is hard to build: it fails the same check.
+    ap_data = noise(30000, 63)
+    z = os.path.join(work, "aes-punch-mac.zip")
+    write_aes_zip(z, [("Ap/stored.bin", ap_data, 0, 2, 3)], secret.encode(), tamper="Ap/stored.bin")
+    d = os.path.join(work, "aes-punch-mac-out")
+    before = snap(z)
+    env = lucky_env(20000, max_test=1000, password=secret)
+    code, out = run("plan", z, d, env=env)
+    assert code == 0 and "punchFiles=1" in out and "encrypted=1 passwordOk=1 badPassword=0" in out, out   # headers only, as planned
+    code, out = run("run", z, d, env=env)
+    assert code == 1 and "failed its check" in out and "Nothing was removed" in out, out
+    assert snap(z) == before and not dest_files(d), out
+    assert not is_sparse(z), "the zip was put into hole-punch mode before its authentication code was checked"
+    z = os.path.join(work, "aes-punch-ok.zip")   # the same zip undamaged goes through the pass and extracts
+    write_aes_zip(z, [("Ap/stored.bin", ap_data, 0, 2, 3)], secret.encode())
+    d = os.path.join(work, "aes-punch-ok-out")
+    code, out = run("run", z, d, env=env)
+    assert code == 0 and out.strip().endswith("done"), out
+    expect_tree(d, {"Ap/stored.bin": ap_data})
+    ok("AES hole-punch with nothing to test: the authentication code is checked read-only before any zip data is freed")
 
     # RAR, made by WinRAR's own Rar.exe when it's installed
     if not os.path.exists(RAR):

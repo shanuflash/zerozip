@@ -56,7 +56,11 @@ public:
     // Decrypts `n` bytes of the entry's data. For AES `p` is the ciphertext, which is also fed to
     // the authentication code, so it must be called on every byte of the data, in order.
     void Decrypt(uint8_t* p, size_t n);
-    // AES: whether the authentication code (kAesMac bytes) matches everything decrypted.
+    // AES: feeds `n` bytes of ciphertext to the authentication code only, without decrypting, so a
+    // read-only pass can check an entry before anything is changed. Then call Finish().
+    void Authenticate(const uint8_t* p, size_t n);
+    // AES: whether the authentication code (kAesMac bytes) matches everything fed to it, and
+    // every CNG call along the way worked.
     bool Finish(const uint8_t* mac);
 
 private:
@@ -72,6 +76,7 @@ private:
     std::vector<uint8_t> stream_;     // keystream not used yet
     size_t streamPos_ = 0;
     uint64_t counter_ = 1;
+    bool failed_ = false;             // a CNG call failed: the output can't be trusted
 };
 
 }  // namespace zipcrypt

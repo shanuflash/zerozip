@@ -252,6 +252,13 @@ uint64_t PunchOverride() {
     return n && n < 32 ? _wcstoui64(v, nullptr, 10) : UINT64_MAX;
 }
 
+// Test hook: the biggest entry worth decrypting just to test a password (kTestMax unless overridden).
+uint64_t TestMaxOverride(uint64_t normal) {
+    wchar_t v[32];
+    DWORD n = GetEnvironmentVariableW(L"ZEROZIP_TEST_MAX_TEST", v, 32);
+    return n && n < 32 ? _wcstoui64(v, nullptr, 10) : normal;
+}
+
 // One path component made safe for Windows. Returns false for "..".
 bool CleanPart(std::wstring& s) {
     if (s == L"..") return false;
@@ -1041,30 +1048,38 @@ std::vector<std::wstring> KeepPaths(const Archive& arc) {
 
 constexpr uint64_t kTestMax = 256ull << 20;   // the biggest entry worth decrypting just to test a password
 
-// Whether a run will have to decrypt `e`: it is still in the zip and will be extracted.
-bool NeedsPassword(const ZipEntry& e, uint64_t zipSize) {
-    return e.crypt && !e.isDir && !e.path.empty() && e.offset < zipSize && !MethodProblem(e);
+// Whether a run will have to decrypt `e`: it is still in the zip and will be extracted. `lostAt` is the
+// offset of the entry a stopped run lost partway through, if any: its data was being freed, so even
+// its encryption header may be gone, and it is skipped rather than decrypted.
+bool NeedsPassword(const ZipEntry& e, uint64_t zipSize, uint64_t lostAt) {
+    return e.crypt && !e.isDir && !e.path.empty() && e.offset < zipSize && e.offset != lostAt && !MethodProblem(e);
 }
 
-bool AnyEncrypted(const ZipIndex& idx, uint64_t zipSize) {
+bool AnyEncrypted(const ZipIndex& idx, uint64_t zipSize, uint64_t lostAt) {
     for (auto& e : idx.entries)
-        if (NeedsPassword(e, zipSize)) return true;
+        if (NeedsPassword(e, zipSize, lostAt)) return true;
     return false;
 }
 
+// Whether decrypting `e` in full and having it pass proves the password: an AES entry's authentication
+// code always does, but ZipCrypto's CRC of an empty file says nothing.
+bool ProvesPassword(const ZipEntry& e) { return e.crypt == 2 || (e.crypt && e.size > 0); }
+
 // The cheapest encrypted entry to decrypt in full as a test of the password: small, and with
 // something in it to check. Null if there is none, so a password can only be trusted so far.
-const ZipEntry* PickTest(const ZipIndex& idx, uint64_t zipSize) {
+const ZipEntry* PickTest(const ZipIndex& idx, uint64_t zipSize, uint64_t lostAt) {
     const ZipEntry* best = nullptr;
+    const uint64_t testMax = TestMaxOverride(kTestMax);
     auto cost = [](const ZipEntry& e) { return std::max(e.csize, e.size); };
     for (auto& e : idx.entries) {
-        if (!NeedsPassword(e, zipSize) || (e.size == 0 && e.crypt != 2) || cost(e) > kTestMax) continue;   // ZipCrypto's CRC of nothing says nothing
+        if (!NeedsPassword(e, zipSize, lostAt) || !ProvesPassword(e) || cost(e) > testMax) continue;
         if (!best || cost(e) < cost(*best)) best = &e;
     }
     return best;
 }
 
-bool TestZipPassword(Archive& arc, ZipIndex& idx, const std::wstring& dest, zipcrypt::Password& pw, Analysis& a, std::wstring& err);
+bool TestZipPassword(Archive& arc, ZipIndex& idx, const std::wstring& dest, zipcrypt::Password& pw, uint64_t lostAt,
+                     Analysis& a, std::wstring& err);
 
 // ---- RAR names ----------------------------------------------------------------
 
@@ -1189,10 +1204,12 @@ bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a,
     }
     MapPaths(idx, a.dest, KeepPaths(arc), {a.problems, a.problemCount}, a.singleRoot);
 
-    a.encrypted = AnyEncrypted(idx, a.zipBytes);
+    uint64_t lostAt = UINT64_MAX, forced = PunchOverride();
+    if (a.resuming) ReadLostMarker(a.zip, lostAt);
+    a.encrypted = AnyEncrypted(idx, a.zipBytes, lostAt);
     if (a.encrypted) {
         zipcrypt::Password pw(password);
-        if (!pw.Empty() && !TestZipPassword(arc, idx, a.dest, pw, a, err)) return false;
+        if (!pw.Empty() && !TestZipPassword(arc, idx, a.dest, pw, lostAt, a, err)) return false;
     }
     arc.Close();
 
@@ -1204,9 +1221,9 @@ bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a,
     a.margin = kMargin;
     // A ZipCrypto file can't be freed as it is read unless a whole file has been decrypted and
     // checked first (see Run), and there has to be a small enough one for that.
-    bool zipCryptoTestable = PickTest(idx, a.zipBytes) != nullptr;
-    uint64_t lostAt = UINT64_MAX, forced = PunchOverride();
-    if (a.resuming) ReadLostMarker(a.zip, lostAt);
+    // (An AES file with no small one to test is still planned as freed as it goes: Run reads all of its data
+    // once, without changing the zip, to check its authentication code before it frees anything.)
+    bool zipCryptoTestable = PickTest(idx, a.zipBytes, lostAt) != nullptr;
     auto onDisk = [&](uint64_t n) { return (n + vol.cluster - 1) / vol.cluster * vol.cluster; };
 
     Problems bad{a.problems, a.problemCount};
@@ -1389,10 +1406,11 @@ struct Job {
     }
 
     // Checks the password against the encryption header of every encrypted entry still in the zip,
-    // which takes a few bytes per entry. This is the check made before anything is changed.
+    // which takes a few bytes per entry. This is the check made before anything is changed. The entry
+    // the lost-file marker points at is left out: its header may have been freed.
     Pw CheckHeaders(const ZipIndex& idx, std::wstring& err) {
         for (auto& e : idx.entries) {
-            if (!NeedsPassword(e, zipArc->size)) continue;
+            if (!NeedsPassword(e, zipArc->size, markerAt)) continue;
             zipcrypt::Cipher cipher;
             uint64_t pos = e.data, left = e.csize;
             uint8_t mac[zipcrypt::kAesMac];
@@ -1406,6 +1424,45 @@ struct Job {
     // With `punch`, the entry's zip data is freed as it is used, for files too big
     // for the free space.
     bool Extract(const ZipEntry& e, bool punch, std::wstring& err) { return Process(e, punch, false, err); }
+
+    // A read-only pass over an AES entry's ciphertext that computes its authentication code and compares
+    // it with the entry's trailer. Nothing is decrypted or decompressed, and nothing is written or freed,
+    // so it can run before a file is hole-punched: a wrong password then costs nothing. Wrong means the
+    // code doesn't match; Stopped means a stop came partway through (`err` stays empty).
+    enum class Auth { Ok, Wrong, Error, Stopped };
+    Auth AuthenticateAes(const ZipEntry& e, std::wstring& err) {
+        Archive& arc = *zipArc;
+        zipcrypt::Cipher cipher;
+        uint64_t pos = e.data, left = e.csize;
+        uint8_t mac[zipcrypt::kAesMac] = {};
+        Pw r = OpenCipher(e, cipher, pos, left, mac, err);
+        if (r != Pw::Ok) return r == Pw::Wrong ? Auth::Wrong : Auth::Error;
+        uint64_t before = prog.bytesDone, shown = 0;
+        prog.verifying = true;
+        Auth result = Auth::Ok;
+        while (left) {
+            if (!keepGoing()) { result = Auth::Stopped; break; }
+            size_t n = size_t(std::min<uint64_t>(left, kChunk));
+            if (!arc.Read(pos, in.data(), n)) {
+                err = L"Couldn't read the zip: " + ErrText(GetLastError());
+                result = Auth::Error;
+                break;
+            }
+            cipher.Authenticate(in.data(), n);
+            pos += n;
+            left -= n;
+            uint64_t step = std::min<uint64_t>(n, e.size > shown ? e.size - shown : 0);   // progress counts the file's own bytes
+            shown += step;
+            Tick(step);
+        }
+        prog.verifying = false;
+        prog.bytesDone = before;   // the file is extracted next, and counted then
+        if (result == Auth::Ok && !cipher.Finish(mac)) {
+            err = L"\"" + e.name + L"\": it failed its check: the password may be wrong, or the zip is damaged. Nothing was removed for this file.";
+            result = Auth::Wrong;
+        }
+        return result;
+    }
 
     // Decrypts and decompresses an entry to nowhere, to see whether its password and data check out.
     bool TestEntry(const ZipEntry& e, std::wstring& err) { return Process(e, false, true, err); }
@@ -1451,7 +1508,8 @@ struct Job {
         }
 
         uint64_t written = 0;
-        uint64_t punchFrom = (e.data + punchUnit - 1) / punchUnit * punchUnit, punched = 0;
+        // Freeing starts after the encryption header, which a resumed run has to read again to tell the password.
+        uint64_t punchFrom = (e.data + (e.crypt ? EncryptionHeader(e) : 0) + punchUnit - 1) / punchUnit * punchUnit, punched = 0;
         uint32_t crc = 0;
         bool ok = true, stopped = false, io = false;
         std::wstring why;
@@ -1614,15 +1672,21 @@ struct Job {
 
 // Whether `pw` opens the zip's encrypted entries, for Analyze: every entry's verifier first, then one
 // whole entry decrypted and checked. The zip isn't changed.
-bool TestZipPassword(Archive& arc, ZipIndex& idx, const std::wstring& dest, zipcrypt::Password& pw, Analysis& a, std::wstring& err) {
+// With no small enough entry to decrypt, only the verifiers (and for ZipCrypto, the check bytes) vouch for the
+// password, and passwordOk says no more than that. Run doesn't rely on it: before it frees any of an AES
+// entry's data it reads the whole entry once to check its authentication code. That is left out here, as
+// it can mean reading many gigabytes just to draw the plan.
+bool TestZipPassword(Archive& arc, ZipIndex& idx, const std::wstring& dest, zipcrypt::Password& pw, uint64_t lostAt,
+                     Analysis& a, std::wstring& err) {
     Job j(&arc, arc.First(), dest);
     j.pw = &pw;
+    j.markerAt = lostAt;
     j.keepGoing = [] { return true; };
     j.onProgress = [](const Progress&) {};
     Job::Pw r = j.CheckHeaders(idx, err);
     if (r == Job::Pw::Error) return false;
     if (r == Job::Pw::Ok) {
-        if (const ZipEntry* t = PickTest(idx, arc.size)) {
+        if (const ZipEntry* t = PickTest(idx, arc.size, lostAt)) {
             if (!j.TestEntry(*t, err)) {
                 if (!j.checkFailed) return false;
                 r = Job::Pw::Wrong;
@@ -2074,6 +2138,7 @@ bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring&
         if (!LoadRar(n, st, password, err)) {
             if (st.needPw) {   // the names are encrypted: nothing can be listed without the password
                 a.encrypted = true;
+                a.namesHidden = true;
                 a.name = n.Name();
                 a.badPassword = !password.empty();
                 err = password.empty() ? L"This RAR is password protected." : L"The password is wrong.";
@@ -2238,6 +2303,19 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
         return true;
     };
 
+    // A solid RAR's password can only be tried on its first file (TestRarPassword), which may be unencrypted
+    // or empty, and with RAR4 a wrong password isn't noticed until a file fails its check. So in a solid RAR
+    // with encrypted files, no volume is given up until an encrypted file with something in it has been
+    // extracted and has passed its check in this run: a volume dropped before that, for a wrong password,
+    // would leave a set that can't be resumed.
+    bool needProof = false, proved = false;
+    if (st.solid) {
+        for (size_t i = st.skip; i < st.idx.entries.size() && !needProof; i++) {
+            const ZipEntry& e = st.idx.entries[i];
+            needProof = !e.isDir && !e.path.empty() && !e.shadowed && (e.flags & 1) && e.size > 0;
+        }
+    }
+
     std::vector<wchar_t> name(32768), arc(32768);
     size_t k = st.skip;
     for (;;) {
@@ -2279,10 +2357,11 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
                 bool there = SizeOnDisk(e.path, have);
                 uint64_t free = FreeOn(dest) + (there ? have : 0);
                 // A solid RAR gives up its volumes only when the space is needed, and only
-                // if giving them up is enough; otherwise it stops while it still can resume.
+                // if giving them up is enough, and (with encrypted files) once the password has been
+                // proved on a whole file; otherwise it stops while it still can resume.
                 if (st.solid && free < need) {
                     for (size_t v = gone; v < vol && v < st.sizes.size(); v++) freed += st.sizes[v];
-                    if (!sameVolume || free + freed < need) {
+                    if (!sameVolume || free + freed < need || (needProof && !proved)) {
                         err = L"Not enough free space for \"" + e.name + L"\". Free up a little space, then open the RAR again.";
                         return false;
                     }
@@ -2346,6 +2425,7 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
             if (ft.dwLowDateTime || ft.dwHighDateTime) SetFileTime(file.h, &ft, nullptr, &ft);
             file.Close();
             if (!r.Place(e, tmp, err)) return false;
+            if ((e.flags & 1) && e.size > 0) proved = true;   // an encrypted file came out and passed its check
             onFile(e.name, e.size, FileResult::Written);
         }
         r.prog.done++;
@@ -2389,8 +2469,12 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
     Job r(&arc, zip, dest);
     r.pw = &pw;
     r.keepGoing = [this] { return WaitIfPaused(); };
+    // The entry a stopped run lost is skipped, so it needs no password: its encryption header may be gone too.
+    // (A run that isn't resuming starts with no such marker.)
+    if (resuming) ReadLostMarker(zip, r.markerAt);
+    const uint64_t lostAt = r.markerAt;
     // The password is checked against every encrypted entry before anything is created or removed.
-    if (AnyEncrypted(idx, arc.size)) {
+    if (AnyEncrypted(idx, arc.size, lostAt)) {
         if (pw.Empty()) { err = L"This zip is password protected."; return false; }
         Job::Pw ok = r.CheckHeaders(idx, err);
         if (ok == Job::Pw::Wrong) err = L"The password is wrong.";
@@ -2401,9 +2485,7 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
         return false;
     }
 
-    if (resuming) {
-        ReadLostMarker(zip, r.markerAt);
-    } else {
+    if (!resuming) {
         DeleteFileW(LostMarkerPath(zip).c_str());
         if (!WriteSidecar(arc, idx, dest, err)) return false;
     }
@@ -2460,8 +2542,10 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
                 if (punch && e.crypt && !r.tested) {
                     // Punching frees data before the file's own check can pass, so first make sure the
                     // password is right by decrypting a whole small entry. With none to try, ZipCrypto's
-                    // 1-byte check is too weak to free anything on; AES's 2 bytes and its code are enough.
-                    if (const ZipEntry* t = PickTest(idx, arc.size)) {
+                    // 1-byte check is too weak to free anything on, so it isn't punched. An AES entry's
+                    // 2-byte verifier is too weak too, but its authentication code can be checked without
+                    // changing anything: one read-only pass over its data, however big, before any is freed.
+                    if (const ZipEntry* t = PickTest(idx, arc.size, lostAt)) {
                         if (!r.TestEntry(*t, err)) {
                             if (r.checkFailed) err = L"The password is wrong.";
                             return false;
@@ -2469,6 +2553,9 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
                         r.tested = true;
                     } else if (e.crypt == 1) {
                         punch = false;
+                    } else {
+                        if (r.AuthenticateAes(e, err) != Job::Auth::Ok) return false;   // a stop leaves `err` empty
+                        r.tested = true;
                     }
                 }
                 if (!fits && (!punch || freeNow + e.csize < e.size + kMargin + kWindow)) {
@@ -2476,7 +2563,7 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
                     return false;
                 }
                 if (!r.Extract(e, punch, err)) return false;
-                if (e.crypt) r.tested = true;   // its CRC or authentication code passed
+                if (ProvesPassword(e)) r.tested = true;   // its CRC or authentication code passed; an empty ZipCrypto file's CRC proves nothing
                 onFile(e.name, e.size, FileResult::Written);
             }
         }
