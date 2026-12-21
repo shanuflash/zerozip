@@ -1005,7 +1005,7 @@ std::wstring ReadyVersion() { return g_readyVer; }
 std::wstring Caption() {
     if (!g_on) return L"Not checking for updates";
     if (g_installing) return L"ZeroZip will close and reopen";
-    if (g_busyNote) return L"Close other ZeroZip windows first";
+    if (g_busyNote) return L"Close other ZeroZip windows to update";
     if (g_ready) return L"ZeroZip " + g_readyVer + L" is ready";
     if (g_checking) return L"Checking…";
     return L"Checks GitHub once a day";

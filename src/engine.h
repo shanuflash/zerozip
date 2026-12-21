@@ -91,6 +91,11 @@ struct Progress {
 
 enum class FileResult { Written, Verified, Lost };
 
+// Words the engine's errors share with the window, which picks a title or a layout by matching them.
+inline constexpr wchar_t kCheckFailedWhy[] = L"it failed its check, so the zip may be damaged";
+inline constexpr wchar_t kNothingRemoved[] = L"Nothing was removed for this file.";
+inline constexpr wchar_t kEmptyZipKept[] = L"Every file was extracted, but the empty zip couldn't be deleted";
+
 std::wstring SidecarPath(const std::wstring& zip);
 std::wstring LostMarkerPath(const std::wstring& zip);
 std::wstring ArchiveName(const std::wstring& path);

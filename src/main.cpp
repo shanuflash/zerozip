@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <appmodel.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -27,6 +28,8 @@
 #include "gfx.h"
 #include "resource.h"
 #include "update.h"
+
+#pragma comment(lib, "comctl32.lib")   // TaskDialogIndirect; the manifest asks for version 6
 
 namespace {
 
@@ -274,12 +277,12 @@ void Detail(float x, float y, float w, const std::wstring& label, const std::wst
     g_gfx.Text(value, Font::Body, R(x + 130, y, w - 130, 20), g_gfx.theme.text1);
 }
 
-// The size line under an archive's name: "7 files · 2.9 MB zipped, 7.3 MB unpacked".
+// The size line under an archive's name: "7 files · 2.9 MB, extracts to 7.3 MB".
 std::wstring SizeLine(const Analysis& a) {
-    if (a.problemCount && !a.files) return Fmt(double(a.zipBytes)) + (a.rar ? L" packed" : L" zipped");   // nothing in it can be listed
+    if (a.problemCount && !a.files) return Fmt(double(a.zipBytes));   // nothing in it can be listed
     std::wstring s = Plural(a.files, L"file", L"files");
     if (a.parts > 1) s += L" · " + Plural(a.parts, L"part", L"parts");
-    return s + L" · " + Fmt(double(a.zipBytes)) + (a.rar ? L" packed, " : L" zipped, ") + Fmt(double(a.unpacked)) + L" unpacked";
+    return s + L" · " + Fmt(double(a.zipBytes)) + L", extracts to " + Fmt(double(a.unpacked));
 }
 
 // A path cut down in the middle to fit `maxW` DIPs in font `f`.
@@ -352,7 +355,7 @@ float DrawHome(float W) {
     g_gfx.Stroke(R(kPad, kPad, w, zoneH), t.dashed, 14, 1.5f, true);
     float cx = kPad + w / 2, y = kPad + 36;
     g_gfx.Text(L"Drop a zip or RAR here", Font::Subtitle, R(kPad, y, w, 28), t.text1, Align::Center);
-    g_gfx.Text(L"It's deleted as it unpacks, so it fits on a nearly full drive.", Font::Body, R(kPad + 12, y + 34, w - 24, 20), t.text2,
+    g_gfx.Text(L"It's deleted as it extracts, so its files fit on a nearly full drive.", Font::Body, R(kPad + 12, y + 34, w - 24, 20), t.text2,
                Align::Center);
     std::wstring choose = L"Choose file";
     Button(kBrowse, cx - ButtonWidth(choose, Kind::Primary) / 2, y + 72, choose, Kind::Primary);
@@ -464,7 +467,7 @@ float DrawReady(float W) {
         uint64_t need = a.freeBytes > uint64_t(std::max<int64_t>(a.minFree, 0)) ? a.freeBytes - uint64_t(std::max<int64_t>(a.minFree, 0)) : 0;
         g_gfx.Text(fits ? kGlyphCheck : kGlyphWarning, Font::Icon12, R(x, y + 4, 14, 14), tone);
         g_gfx.Text(fits ? L"Fits on " + vol : L"Not enough space", Font::Body, R(x + 20, y, w - 20, 20), fits ? t.text1 : t.warn);
-        g_gfx.Text(fits ? L"needs " + Fmt(double(need)) + L" more \u00b7 " + Fmt(double(a.freeBytes)) + L" free"
+        g_gfx.Text(fits ? L"uses " + Fmt(double(need)) + L" of " + Fmt(double(a.freeBytes)) + L" free"
                         : L"Free up " + Fmt(double(int64_t(a.margin) - a.minFree)) + L" more on " + vol,
                    Font::Caption, R(x, y + 2, w, 16), fits ? t.text2 : t.warn, Align::Right);
         y += 20 + 12;
@@ -472,20 +475,19 @@ float DrawReady(float W) {
     if (!a.lost.empty())
         y += Notice(x, y, w, Tone::Warn, Leaf(a.lost) + L" was lost last time and will be skipped", L"") + 10;
     else if (a.resuming)
-        y += Notice(x, y, w, Tone::Good, L"Continuing where it stopped", L"") + 10;
+        y += Notice(x, y, w, Tone::Good, L"Resuming where it stopped", L"") + 10;
     if (!a.sameVolume)
         y += Notice(x, y, w, Tone::Warn, a.rar ? L"The RAR and the folder are on different drives" : L"The zip and the folder are on different drives",
-                    L"The folder's drive needs room for every file.") + 10;
+                    L"Deleting it won't free space on the folder's drive, so that drive needs room for every file.") + 10;
     if (a.solidRisk)
         y += Notice(x, y, w, Tone::Warn, L"Solid RAR: let it finish",
-                    L"Its parts can only be read from the start, so once the first is deleted, it can't be stopped and resumed. "
-                    L"Pausing is fine.") + 10;
+                    L"It can only be read from the start. Once its first part is deleted, you can pause it, but not stop and resume it.") + 10;
     if (a.punchFiles) {
         std::wstring names;
         for (auto& n : a.punchNames) names += (names.empty() ? L"" : L", ") + Leaf(n);
         if (a.punchFiles > a.punchNames.size()) names += L"…";
         y += Notice(x, y, w, Tone::Warn, Plural(a.punchFiles, L"file is", L"files are") + L" bigger than the free space",
-                    names + L". Their zip data is freed as they extract, so a power cut during one loses that file.") + 10;
+                    names + L". Each is removed from the zip as it extracts, so a power cut during one loses that file.") + 10;
     }
     y += 8;
 
@@ -500,7 +502,7 @@ float DrawReady(float W) {
     y += 72 + 18;
 
     g_gfx.Text(a.parts > 1 ? L"Its parts are deleted as it extracts."
-               : a.rar     ? L"The RAR is deleted as it extracts."
+               : a.rar     ? L"The RAR is deleted once it's extracted."
                            : L"The zip is deleted as it extracts.",
                Font::Caption,
                R(x, y + 10, w - 200, 16), t.text2);
@@ -584,13 +586,13 @@ float DrawRunning(float W) {
     Button(kStop, W - kPad - kButtonH, y + 2, L"", Kind::Icon, !stopping && !p.unstoppable, kGlyphClose);
     y += 50;
 
-    // One progress bar, and what is out, what is still in the zip and what is free.
+    // One progress bar, and what is extracted, how big the zip is now and what is free.
     double total = double(std::max<uint64_t>(p.bytesTotal, 1));
     float doneF = float(std::clamp(double(p.bytesDone) / total, 0.0, 1.0));
     g_gfx.Fill(R(x, y, w, 8), t.track, 4);
     if (doneF > 0) g_gfx.Fill(R(x, y, std::max(8.f, w * doneF), 8), t.accent, 4);
     y += 8 + 10;
-    g_gfx.Text(Fmt(double(p.bytesDone)) + L" out \u00b7 " + Fmt(double(p.zipBytes)) + (g_a.rar ? L" still in the RAR" : L" still zipped") +
+    g_gfx.Text(Fmt(double(p.bytesDone)) + L" extracted \u00b7 " + (g_a.rar ? L"RAR now " : L"zip now ") + Fmt(double(p.zipBytes)) +
                    L" \u00b7 " + Fmt(double(p.freeBytes)) + L" free on " + VolumeName(),
                Font::Caption, R(x, y, w, 16), t.text2);
     y += 16 + 14;
@@ -601,7 +603,7 @@ float DrawRunning(float W) {
     std::wstring left = g_paused ? L"Paused" : L"Calculating…";
     if (!g_paused && g_rate > 0 && g_samples.size() > 3)
         left = Words(uint64_t(double(p.bytesTotal - std::min(p.bytesTotal, p.bytesDone)) / g_rate * 1000));
-    std::wstring state = p.verifying ? L"  (checking)" : p.punching ? L"  (freeing as it goes)" : L"";
+    std::wstring state = p.verifying ? L"  (checking)" : p.punching ? L"  (removing from the zip)" : L"";
     Detail(x, y, w, L"Now", (p.current.empty() ? L"Starting…" : Leaf(p.current)) + state);
     Detail(x, y + 24, w, L"Time left", left);
     Detail(x, y + 48, w, L"Files left", Num(g_a.files - std::min(g_a.files, p.done)) + L" (" +
@@ -609,27 +611,15 @@ float DrawRunning(float W) {
     return y + 48 + 20;
 }
 
-// "50 files, 2.4 GB, are in <path>. The zip is gone." with the path in the mono font, on the same line if it fits.
+// "Extracted 50 files (2.4 GB) and deleted the zip." with the folder in the mono font on a line of its own.
 float DoneText(float x, float y, float w) {
     const Theme& t = g_gfx.theme;
     const Analysis& a = g_a;
-    std::wstring head = Plural(a.files, L"file", L"files") + L", " + Fmt(double(a.unpacked)) + (a.files == 1 ? L", is in " : L", are in ");
-    std::wstring tail = std::wstring(L". ") + (a.parts > 1 ? L"Its parts are gone." : a.rar ? L"The RAR is gone." : L"The zip is gone.");
-    float hw = g_gfx.TextWidth(head, Font::Body), tw = g_gfx.TextWidth(tail, Font::Body);
-    float full = g_gfx.TextWidth(a.dest, Font::Mono);
-    float px = x + hw, py = y;
-    float h = 20;
-    if (hw + full + tw > w) {   // the path goes on a line of its own
-        px = x;
-        py = y + 22;
-        h = 42;
-    }
+    std::wstring head = L"Extracted " + Plural(a.files, L"file", L"files") + L" (" + Fmt(double(a.unpacked)) + L") and deleted " +
+                        (a.parts > 1 ? L"its parts." : a.rar ? L"the RAR." : L"the zip.");
     g_gfx.Text(head, Font::Body, R(x, y, w, 20), t.text2);
-    std::wstring path = FitPath(a.dest, Font::Mono, w - (px - x) - tw);
-    float pw = g_gfx.TextWidth(path, Font::Mono);
-    g_gfx.Text(path, Font::Mono, R(px, py + 1, pw + 2, 18), t.text1);
-    g_gfx.Text(tail, Font::Body, R(px + pw, py, std::max(x + w - px - pw, 1.f), 20), t.text2);
-    return h;
+    g_gfx.Text(FitPath(a.dest, Font::Mono, w), Font::Mono, R(x, y + 23, w, 18), t.text1);
+    return 42;
 }
 
 float DrawEnd(float W) {
@@ -651,7 +641,7 @@ float DrawEnd(float W) {
             break;
         case EndKind::Problem:
             fg = t.danger; tint = t.dangerTint; glyph = kGlyphWarning;
-            title = g_endTitle.empty() ? L"Stopped" : g_endTitle;
+            title = g_endTitle.empty() ? L"Couldn't finish extracting" : g_endTitle;
             buttons = {{kAnother, L"Close"}, {kResume, L"Try again"}};
             break;
         case EndKind::CantOpen:
@@ -872,7 +862,7 @@ MenuResult SwitchModernMenu(bool on) {
 void OnMenuSwitched(MenuResult r) {
     g_menuBusy = false;
     g_menu = !MenuPackage().empty();
-    g_menuNote = r == kMenuFailed ? (g_menu ? L"Windows couldn't remove it" : L"Windows couldn't add it") : L"";
+    g_menuNote = r == kMenuFailed ? (g_menu ? L"Windows couldn't remove it. Try again." : L"Windows couldn't add it. Try again.") : L"";
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
@@ -884,7 +874,7 @@ void LoadMenu() {
     if (g_modernMenu) {
         std::wstring package = MenuPackage();
         g_menu = !package.empty();
-        if (g_menu && package.rfind(L"ZeroZip_" ZEROZIP_PACKAGE_VERSION L"_", 0) != 0) g_menuNote = L"Turn it off and on to update it";
+        if (g_menu && package.rfind(L"ZeroZip_" ZEROZIP_PACKAGE_VERSION L"_", 0) != 0) g_menuNote = L"Out of date. Turn it off and on to update.";
         for (const wchar_t* type : kMenuTypes) RegDeleteTreeW(HKEY_CURRENT_USER, MenuKey(type).c_str());   // would show up twice
         return;
     }
@@ -966,9 +956,9 @@ void Read(std::wstring zip, std::wstring dest, bool same = false) {
         try {
             r->ok = Analyze(zip, dest, r->a, r->err, *pw);
         } catch (const std::bad_alloc&) {
-            r->err = L"The zip's file list is too large to read.";
+            r->err = L"ZeroZip ran out of memory reading its file list. Close other apps, then try again.";
         } catch (const std::exception&) {
-            r->err = L"The zip couldn't be read.";
+            r->err = L"ZeroZip hit an unexpected error reading its file list. Try again.";
         }
         Wipe(*pw);
         g_reading--;   // before the result is posted, so the window can start extracting as soon as it gets it
@@ -978,10 +968,15 @@ void Read(std::wstring zip, std::wstring dest, bool same = false) {
 
 void StartRun();
 
-// The engine's words for a file that failed its CRC check before anything was removed for it:
-// "name": It failed its CRC check, so the zip may be damaged. Nothing was removed for this file.
+// The engine's words for a file that failed its check before anything was removed for it:
+// "name": It failed its check, so the zip may be damaged. Nothing was removed for this file.
+// Built from the engine's own phrases, so the two can't drift apart.
 bool DamagedFile(const std::wstring& err, std::wstring& name) {
-    static const std::wstring tail = L"\": It failed its CRC check, so the zip may be damaged. Nothing was removed for this file.";
+    static const std::wstring tail = [] {
+        std::wstring why = kCheckFailedWhy;
+        why[0] = wchar_t(towupper(why[0]));
+        return L"\": " + why + L". " + kNothingRemoved;
+    }();
     if (err.size() <= tail.size() + 1 || err[0] != L'"' || err.compare(err.size() - tail.size(), tail.size(), tail) != 0) return false;
     name = err.substr(1, err.size() - tail.size() - 1);
     return true;
@@ -1097,7 +1092,7 @@ void StartRun() {
     }
     g_ex.Reset();
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);   // don't let the PC sleep mid-run
-    ShutdownBlockReasonCreate(g_hwnd, L"ZeroZip is extracting a zip");
+    ShutdownBlockReasonCreate(g_hwnd, L"ZeroZip is extracting files");
     SetTimer(g_hwnd, kTick, 33, nullptr);   // 30 fps while extracting
     Go(Screen::Running);
     std::wstring zip = g_a.zip, dest = g_a.dest;
@@ -1113,9 +1108,9 @@ void StartRun() {
                 [](const std::wstring&, uint64_t, FileResult) {},
                 r->err, *pw);
         } catch (const std::bad_alloc&) {
-            r->err = L"ZeroZip ran out of memory. Everything done so far is kept; open it again to resume.";
+            r->err = L"ZeroZip ran out of memory. Everything extracted so far is kept. Close other apps, then try again.";
         } catch (const std::exception&) {
-            r->err = L"Something went wrong. Everything done so far is kept; open it again to resume.";
+            r->err = L"ZeroZip hit an unexpected error. Everything extracted so far is kept, so you can try again.";
         }
         Wipe(*pw);
         r->stopped = !r->ok && r->err.empty();
@@ -1139,16 +1134,19 @@ void OnDone(RunResult* r) {
     } else if (r->stopped) {
         std::wstring left = g_a.parts > 1 ? L"its parts" : g_a.rar ? L"the RAR" : L"the zip";
         size_t total = g_a.files, out = std::min(g_prog.done, total);   // the engine's count has the folders in it too
-        ShowEnd(EndKind::Stopped, Num(out) + L" of " + Plural(total, L"file", L"files") + (total == 1 ? L" is out" : L" are out") +
-                                      L". The rest " + (total - out == 1 ? L"is" : L"are") + L" still in " + left +
-                                      L", so you can resume now or later.");
+        ShowEnd(EndKind::Stopped, L"Extracted " + Num(out) + L" of " + Plural(total, L"file", L"files") + L". The rest " +
+                                      (total - out == 1 ? L"is" : L"are") + L" still in " + left +
+                                      L": resume now, or open it again later.");
     } else {
         FlashWindow(g_hwnd, TRUE);
         std::wstring name;
         if (DamagedFile(r->err, name))
             ShowEnd(EndKind::Problem,
-                    L"\"" + name + L"\" failed its check, so the zip may be damaged. That file is still in the zip, and nothing else was lost.",
-                    L"Stopped: a damaged file");
+                    L"\"" + name + L"\" failed its check, so the zip may be damaged. That file is still in the zip, and nothing else was lost. "
+                    L"If it fails again, get a fresh copy of the zip.",
+                    L"Damaged file");
+        else if (r->err.rfind(kEmptyZipKept, 0) == 0)
+            ShowEnd(EndKind::Problem, r->err, L"Extracted, but the zip is still there");
         else
             ShowEnd(EndKind::Problem, r->err);
     }
@@ -1157,6 +1155,27 @@ void OnDone(RunResult* r) {
 }
 
 // ---- dialogs ---------------------------------------------------------------------------
+
+// The close prompt: a task dialog whose buttons name what they do. "Keep extracting" is the default and
+// closes the prompt; `stop` is the other button (none: just "Keep extracting"). True if it was chosen.
+bool AskClose(HWND owner, const wchar_t* text, const wchar_t* stop) {
+    enum { kStopId = 1001, kKeepId = 1002 };
+    const TASKDIALOG_BUTTON buttons[] = {{kStopId, stop ? stop : L""}, {kKeepId, L"Keep extracting"}};
+    TASKDIALOGCONFIG cfg = {};
+    cfg.cbSize = sizeof(cfg);
+    cfg.hwndParent = owner;
+    cfg.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW;
+    cfg.dwCommonButtons = 0;
+    cfg.pszWindowTitle = L"ZeroZip";
+    cfg.pszMainIcon = TD_WARNING_ICON;
+    cfg.pszContent = text;
+    cfg.pButtons = stop ? buttons : buttons + 1;
+    cfg.cButtons = stop ? 2 : 1;
+    cfg.nDefaultButton = kKeepId;
+    int pressed = kKeepId;
+    if (FAILED(TaskDialogIndirect(&cfg, &pressed, nullptr, nullptr))) return false;
+    return pressed == kStopId;
+}
 
 std::wstring Pick(bool folder, const std::wstring& start) {
     Microsoft::WRL::ComPtr<IFileOpenDialog> d;
@@ -1174,7 +1193,7 @@ std::wstring Pick(bool folder, const std::wstring& start) {
         Microsoft::WRL::ComPtr<IShellItem> at;
         if (!dir.empty() && SUCCEEDED(SHCreateItemFromParsingName(dir.c_str(), nullptr, IID_PPV_ARGS(&at)))) d->SetFolder(at.Get());
     } else {
-        COMDLG_FILTERSPEC spec[] = {{L"Zip and RAR archives", L"*.zip;*.z01;*.001;*.rar"}, {L"All files", L"*.*"}};
+        COMDLG_FILTERSPEC spec[] = {{L"Zips and RARs", L"*.zip;*.z01;*.001;*.rar"}, {L"All files", L"*.*"}};
         d->SetFileTypes(2, spec);
         d->SetTitle(L"Choose a zip or RAR to extract");
     }
@@ -1467,17 +1486,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_running) {
                 if (g_closing) return 0;
                 if (g_prog.unstoppable) {
-                    MessageBoxW(hwnd,
-                                L"This solid RAR can't be stopped partway now: its first part is gone, and the rest can only be "
-                                L"read after it. Let it finish, or pause it.",
-                                L"ZeroZip", MB_OK | MB_ICONWARNING);
+                    AskClose(hwnd,
+                             L"This solid RAR can't be stopped now. Its first part is deleted, and the rest can only be read after it. "
+                             L"Let it finish, or pause it.",
+                             nullptr);
                     return 0;
                 }
-                int r = MessageBoxW(hwnd,
-                                    L"ZeroZip is still extracting.\n\nStop and close? Everything done so far is kept, "
-                                    L"and opening it again picks up where it stopped.",
-                                    L"ZeroZip", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
-                if (r != IDOK) return 0;
+                if (!AskClose(hwnd,
+                              L"ZeroZip is still extracting.\n\nEverything extracted so far is kept. Open it again to resume.",
+                              L"Stop and close"))
+                    return 0;
                 // The window closes once the run has stopped; a file being freed as it
                 // goes is finished first, which can take a while.
                 g_closing = true;
