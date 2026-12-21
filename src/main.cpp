@@ -1392,19 +1392,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
-// RedirectionGuard: this process won't follow a junction that a non-administrator made. Where Windows
-// doesn't have it the call fails and is ignored. SetProcessMitigationPolicy is looked up at run time.
-void EnableRedirectionGuard() {
-    using SetPolicy = BOOL(WINAPI*)(PROCESS_MITIGATION_POLICY, PVOID, SIZE_T);
-    const auto set = reinterpret_cast<SetPolicy>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessMitigationPolicy"));
-    if (!set) return;
-    PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY policy{};
-    policy.EnforceRedirectionTrust = 1;
-    set(ProcessRedirectionTrustPolicy, &policy, sizeof policy);
-}
-
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
-    EnableRedirectionGuard();
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     // Run by the installer and by the menu switch, and with no window. Not counted as ZeroZip running.
