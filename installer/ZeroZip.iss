@@ -8,6 +8,13 @@
 #define AppUrl "https://github.com/shanuflash/zerozip"
 #define AppVersion GetStringFileInfo("..\ZeroZip.exe", PRODUCT_VERSION)
 
+; Only for looking at the wizard without installing: `ISCC /DPreview /O<dir> installer\ZeroZip.iss` builds a
+; setup that needs no elevation and has no mutexes, and /DWizStyle="modern dark windows11 hidebevels"
+; (or any other WizardStyle) forces an appearance. Never ship a build made with these.
+#ifndef WizStyle
+#define WizStyle "modern dynamic windows11 hidebevels"
+#endif
+
 [Setup]
 ; The double brace is Inno's escape; the uninstall key is {25DF0DBC-E33E-4208-B769-5F26377CC0CC}_is1.
 AppId={{25DF0DBC-E33E-4208-B769-5F26377CC0CC}
@@ -24,13 +31,19 @@ VersionInfoProductName={#AppName}
 VersionInfoDescription=ZeroZip setup
 DefaultDirName={autopf}\{#AppName}
 DisableProgramGroupPage=yes
+#ifdef Preview
+PrivilegesRequired=lowest
+#else
 PrivilegesRequired=admin
+#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; ZeroZip creates this mutex while it runs. The same name is in the [Code] below, where the silent
 ; self-update waits for it before Setup's own check (which would stop a silent setup) runs.
+#ifndef Preview
 AppMutex=ZeroZip.Running.{{25DF0DBC-E33E-4208-B769-5F26377CC0CC}
 SetupMutex=ZeroZipSetup.{{25DF0DBC-E33E-4208-B769-5F26377CC0CC}
+#endif
 ; ZeroZipShell.dll is loaded by Explorer's COM surrogate, not by an app Setup can close, so only
 ; look for running exes. The DLL is replaced at the next restart if it is still loaded.
 CloseApplicationsFilter=*.exe
@@ -41,7 +54,20 @@ SetupIconFile=..\assets\zerozip.ico
 UninstallDisplayIcon={app}\{#AppExe}
 Compression=lzma2
 SolidCompression=yes
-WizardStyle=modern
+; The modern look in Windows 11 style, light or dark as Windows is set, with no bevel lines.
+WizardStyle={#WizStyle}
+; The logo on a transparent background, in the sizes Setup picks from for each display scaling
+; (installer\make_wizard_images.py makes them), so it fits in light and dark.
+; The same files for the dynamic dark look, since the built-in dark images would replace them otherwise.
+; With no back color, the page's own shows through in both.
+WizardSmallImageFile=wizard-small-*.png
+WizardSmallImageFileDynamicDark=wizard-small-*.png
+WizardImageFile=wizard-*x*.png
+WizardImageFileDynamicDark=wizard-*x*.png
+WizardImageBackColor=none
+WizardImageBackColorDynamicDark=none
+; No separate Ready page: the Tasks page's button is Install.
+DisableReadyPage=yes
 ; Code signing comes later, in CI. Define a sign tool with `ISCC /Sname=command`, for example
 ; /Szerozip="signtool.exe sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a $f",
 ; then turn these two lines on. SignedUninstaller needs SignTool.
@@ -50,6 +76,9 @@ WizardStyle=modern
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+SelectTasksLabel2=Select the additional tasks you would like Setup to perform while installing [name], then click Install.
 
 [Tasks]
 Name: "menu"; Description: "Add 'Extract with ZeroZip' to the right-click menu"
@@ -286,6 +315,9 @@ procedure CurPageChanged(CurPageID: Integer);
 var
   Old, Moved: Integer;
 begin
+  // There is no Ready page, so the Tasks page is the last one before the install starts.
+  if CurPageID = wpSelectTasks then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
   if (CurPageID = wpFinished) and (OldPortableExe <> '') then
   begin
     Old := WizardForm.RunList.Top;
