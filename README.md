@@ -43,9 +43,9 @@ The installer's "Add 'Extract with ZeroZip' to the right-click menu" box, which 
 
 ## Updates
 
-About a minute after it starts, and then at most once a day, ZeroZip asks GitHub for the latest release (one HTTPS request to `api.github.com`). The request carries no information about you or your PC, only the usual network address and the name `ZeroZip-update-check`. Nothing is sent when you turn the check off.
+ZeroZip checks when it opens, a second or two after the window shows, and then once a day while it stays open, by asking GitHub for the latest release (one HTTPS request to `api.github.com`). The request carries no information about you or your PC, only the usual network address and the name `ZeroZip-update-check`. Nothing is sent when you turn the check off.
 
-If the release is newer, ZeroZip downloads its setup to `%LOCALAPPDATA%\ZeroZip\Updates` and the **Updates** row on the first screen says "ZeroZip x.y.z is ready". Nothing is installed until you press **Update**, which runs the setup (it asks for admin) and restarts ZeroZip. Nothing is checked, downloaded or installed while a zip is being extracted.
+The **Updates** row on the first screen shows what it is doing: "Version x.y.z · checking for updates…", then "up to date" or "couldn't check". If the release is newer, ZeroZip downloads its setup to `%LOCALAPPDATA%\ZeroZip\Updates` ("Downloading x.y.z · 45%" with a thin progress bar), checks it ("Checking x.y.z…"), and the row says "x.y.z is ready". Nothing is installed until you press **Update**, which runs the setup (it asks for admin) and restarts ZeroZip. Nothing is checked, downloaded or installed while a zip is being extracted.
 
 - **Turn it off:** the switch on the Updates row. That also deletes a downloaded update. The setting is `CheckUpdates` (0 or 1) in `HKCU\Software\ZeroZip`.
 - **How it's verified:** a download is kept only if all of these hold, and otherwise it is deleted and nothing is installed:
@@ -172,7 +172,7 @@ Test switches, read from the environment:
 | `ZEROZIP_TEST_PUNCH_OVER=<bytes>` | Files at least this big use hole-punch mode, so it can be tested on a drive with plenty of space. |
 | `ZEROZIP_TEST_PASSWORD=<text>` | The password `zztest` gives to `plan` and `run`. |
 | `ZEROZIP_UPDATE_API=<url>` | Where the update check looks instead of GitHub, e.g. `http://127.0.0.1:8000`, which serves `/repos/shanuflash/zerozip/releases/latest` and `/releases/download/<tag>/<file>`. Plain http is accepted for 127.0.0.1 and localhost only. Downloads still have to pass the signature check. |
-| `ZEROZIP_UPDATE_DELAY_MS=<ms>` | The first check this long after start, ignoring the once-a-day limit. |
+| `ZEROZIP_UPDATE_DELAY_MS=<ms>` | The first check this long after start (default 1500). |
 | `ZEROZIP_UPDATE_LOG=<file>` | Appends what the updater did and why it refused something. |
 
 The three `ZEROZIP_UPDATE_*` switches, and the updater itself, are off when ZeroZip runs as administrator.

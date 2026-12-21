@@ -379,6 +379,11 @@ float DrawHome(float W) {
     g_hits.push_back({kUpdates, updates, !upd::Installing()});
     g_gfx.Text(L"Updates", Font::BodyStrong, R(kPad + 18, y + 13, w - 100, 20), t.text1);
     g_gfx.Text(upd::Caption(), Font::Caption, R(kPad + 18, y + 34, w - 100, 16), upd::Ready() ? t.accent : t.text2);
+    if (upd::Downloading()) {   // a thin mint bar under the caption
+        const float bw = w - 100;
+        g_gfx.Fill(R(kPad + 18, y + 54, bw, 3), t.cardLine, 1.5f);
+        if (upd::Percent() > 0) g_gfx.Fill(R(kPad + 18, y + 54, std::max(3.f, bw * float(upd::Percent()) / 100.f), 3), t.accent, 1.5f);
+    }
     Switch(kUpdates, switchX, y + (rowH - 22) / 2, upd::On());
     if (upd::Ready())
         Button(kUpdate, switchX - 14 - ButtonWidth(L"Update", Kind::Primary), y + (rowH - kButtonH) / 2, L"Update", Kind::Primary,
@@ -1478,6 +1483,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case upd::kMsgResult:
             upd::OnResult(lp);
+            return 0;
+        case upd::kMsgProgress:
+            upd::OnProgress();
             return 0;
         case upd::kMsgInstall:
             if (upd::OnInstall(wp)) PostMessageW(hwnd, WM_CLOSE, 0, 0);   // the setup is running: step aside for it

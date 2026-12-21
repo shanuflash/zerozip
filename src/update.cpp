@@ -1,7 +1,7 @@
 // ZeroZip's self-updater; see update.h.
 //
-// About a minute after launch, then at most once a day, one worker thread makes a single HTTPS GET
-// to api.github.com for the latest release. If it is newer than this build, the thread downloads
+// A second or two after launch (every launch), then once a day while ZeroZip stays open, one worker
+// thread makes a single HTTPS GET to api.github.com for the latest release. If it is newer than this build, the thread downloads
 // ZeroZip-<ver>-setup.exe and its .sig, and only keeps them if all of these hold:
 //   1. the setup's SHA-256 is the digest GitHub lists for that asset;
 //   2. the .sig is a valid ECDSA P-256 signature of that SHA-256 under the public key built in below;
@@ -67,8 +67,8 @@ const BYTE kPublicKey[72] = {
 };
 
 constexpr wchar_t kRegKey[] = L"Software\\ZeroZip";
-constexpr DWORD kFirstMs = 60 * 1000;            // first check this long after launch
-constexpr DWORD kDaySecs = 24 * 3600;            // at most one check a day
+constexpr DWORD kFirstMs = 1500;                 // first check this long after launch
+constexpr DWORD kDaySecs = 24 * 3600;            // then one a day while open
 constexpr DWORD kRetryMs = 6 * 3600 * 1000;      // after a network failure
 constexpr DWORD kBusyMs = 5 * 60 * 1000;         // after backing off for an extraction
 constexpr ULONGLONG kMaxSetup = 64ull * 1024 * 1024;
@@ -83,6 +83,12 @@ std::wstring g_readyVer, g_readySetup, g_readySig;
 std::string g_readySha;                     // the setup's SHA-256 (hex) when it was verified
 std::atomic<bool> g_onA{true}, g_extracting{false};
 bool g_busyNote = false;                    // the last Update click found another ZeroZip window busy
+enum class Last { None, UpToDate, Failed };
+Last g_last = Last::None;                   // how the last finished check went, for the caption
+// What the worker is doing, for the caption (it only writes these; the UI thread reads them).
+enum Phase : int { kChecking, kDownloading, kVerifying };
+std::atomic<int> g_phase{kChecking}, g_pct{-1};   // g_pct: download percent, -1 if unknown
+std::atomic<int> g_dlV[3];                        // the version being downloaded
 const wchar_t* g_windowClass = L"ZeroZipWindow";   // (a test switch: the harness points it elsewhere)
 int g_elevatedOverride = -1;                // (a test switch: 0 or 1 instead of asking the token)
 
@@ -104,6 +110,18 @@ bool Elevated() {
 }
 
 bool Abort() { return g_extracting.load() || !g_onA.load(); }
+
+// Worker thread: tells the window the state changed. A new phase always goes through; a new
+// percentage at most about ten times a second.
+void Progress(int phase, int pct) {
+    static std::atomic<ULONGLONG> lastPost{0};
+    const bool newPhase = g_phase.exchange(phase) != phase;
+    const bool newPct = g_pct.exchange(pct) != pct;
+    const ULONGLONG now = GetTickCount64();
+    if (!g_hwnd || !(newPhase || (newPct && now - lastPost.load() >= 100))) return;
+    lastPost = now;
+    PostMessageW(g_hwnd, kMsgProgress, 0, 0);
+}
 
 // ---- small helpers ----------------------------------------------------------------------------
 
@@ -144,16 +162,6 @@ DWORD RegDword(const wchar_t* name, DWORD def) {
 void RegSetDword(const wchar_t* name, DWORD v) {
     RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, name, REG_DWORD, &v, sizeof v);
 }
-
-DWORD NowSecs() {
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER u{{ft.dwLowDateTime, ft.dwHighDateTime}};
-    return DWORD((u.QuadPart - 116444736000000000ull) / 10000000ull);
-}
-
-// With ZEROZIP_UPDATE_API set (tests), the daily limit and its record in the registry are left alone.
-bool TestApi() { return !TestEnv(L"ZEROZIP_UPDATE_API").empty(); }
 
 std::wstring Widen(const std::string& s) {
     std::wstring w;
@@ -675,11 +683,16 @@ Outcome Fetch(const Endpoints& e, const Release& r, Result& out) {
     HANDLE f = OpenPlain(part, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, CREATE_NEW);
     if (f == INVALID_HANDLE_VALUE) return Outcome::Rejected;
     Log(L"downloading %s (%llu bytes)", name.c_str(), r.size);
+    for (int i = 0; i < 3; i++) g_dlV[i] = r.v[i];
+    Progress(kDownloading, 0);
     Sha256 sha;
     bool wrote = sha.ok;
+    ULONGLONG done = 0;
     bool got = HttpGet(e.download, urlBase + name, false, r.size, r.size, 10 * 60 * 1000, [&](const BYTE* p, DWORD n) {
         DWORD wr;
         wrote = sha.Update(p, n) && WriteFile(f, p, n, &wr, nullptr) && wr == n;
+        done += n;
+        Progress(kDownloading, int(std::min<ULONGLONG>(100, done * 100 / r.size)));
         return wrote;
     });
     BYTE hash[32];
@@ -687,6 +700,7 @@ Outcome Fetch(const Endpoints& e, const Release& r, Result& out) {
         CloseHandle(f);
         return fail(Abort() ? Outcome::Aborted : Outcome::NetFail);
     }
+    Progress(kVerifying, -1);
     // 1. the digest GitHub lists for the asset
     const std::string have = Hex(hash, 32);
     Log(L"sha256 expected=%s actual=%s", Widen(r.digest).c_str(), Widen(have).c_str());
@@ -826,7 +840,9 @@ void StartWorker(bool scan) {
         g_scanning = true;
     } else {
         g_checking = true;
-        InvalidateRect(g_hwnd, nullptr, FALSE);   // shows "Checking..."
+        g_phase = kChecking;
+        g_pct = -1;
+        InvalidateRect(g_hwnd, nullptr, FALSE);   // shows "checking for updates…"
     }
     const bool keep = g_on;
     std::thread([scan, keep] {
@@ -861,18 +877,7 @@ void Forget() {   // no longer ready; the files go
 
 void ScheduleFirst() {
     const std::wstring ms = TestEnv(L"ZEROZIP_UPDATE_DELAY_MS");   // a test switch
-    if (!ms.empty()) {
-        Schedule(DWORD(_wtoi(ms.c_str())));
-        return;
-    }
-    DWORD delay = kFirstMs;
-    const DWORD last = RegDword(L"LastUpdateCheck", 0), now = NowSecs();
-    if (last && now >= last && now - last < kDaySecs) delay = std::max(delay, (kDaySecs - (now - last)) * 1000);
-    Schedule(delay);
-}
-
-void RecordCheck() {
-    if (!TestApi()) RegSetDword(L"LastUpdateCheck", NowSecs());
+    Schedule(ms.empty() ? kFirstMs : DWORD(_wtoi(ms.c_str())));   // every launch, no daily limit
 }
 
 // ---- installing ------------------------------------------------------------------------------------
@@ -1002,13 +1007,26 @@ bool Ready() { return g_on && g_ready; }
 bool Installing() { return g_installing; }
 std::wstring ReadyVersion() { return g_readyVer; }
 
+bool Downloading() { return g_checking && g_phase == kDownloading && g_pct >= 0; }
+int Percent() { return g_pct; }
+
 std::wstring Caption() {
-    if (!g_on) return L"Not checking for updates";
+    const std::wstring cur = L"Version " ZZ_WIDEN(ZEROZIP_VERSION_STR);
+    if (Elevated()) return cur;   // nothing is checked as administrator
+    if (!g_on) return cur + L" · updates off";
     if (g_installing) return L"ZeroZip will close and reopen";
     if (g_busyNote) return L"Close other ZeroZip windows to update";
-    if (g_ready) return L"ZeroZip " + g_readyVer + L" is ready";
-    if (g_checking) return L"Checking…";
-    return L"Checks GitHub once a day";
+    if (g_ready) return g_readyVer + L" is ready";
+    if (g_checking) {
+        const std::wstring ver = std::to_wstring(g_dlV[0].load()) + L"." + std::to_wstring(g_dlV[1].load()) + L"." + std::to_wstring(g_dlV[2].load());
+        if (g_phase == kDownloading)
+            return L"Downloading " + ver + (g_pct >= 0 ? L" · " + std::to_wstring(g_pct.load()) + L"%" : L"");
+        if (g_phase == kVerifying) return L"Checking " + ver + L"…";
+        return cur + L" · checking for updates…";
+    }
+    if (g_last == Last::Failed) return cur + L" · couldn't check";
+    if (g_last == Last::UpToDate) return cur + L" · up to date";
+    return cur;   // not checked yet
 }
 
 void SetOn(bool on) {
@@ -1016,7 +1034,7 @@ void SetOn(bool on) {
     g_on = g_onA = on;
     RegSetDword(L"CheckUpdates", on ? 1 : 0);
     if (on) {
-        Schedule(5000);   // asked for just now, so not held to the daily limit
+        Schedule(1000);   // asked for just now
     } else {
         KillTimer(g_hwnd, kTimer);
         Forget();
@@ -1027,7 +1045,7 @@ void SetOn(bool on) {
 void OnTimer() {
     KillTimer(g_hwnd, kTimer);
     if (!g_on || g_ready) return;
-    if (g_checking || g_scanning) return Schedule(2000);
+    if (g_checking || g_scanning) return Schedule(500);
     if (g_extracting) return Schedule(kBusyMs);
     StartWorker(false);
 }
@@ -1061,14 +1079,17 @@ void OnResult(LPARAM lp) {
             g_readySetup = r->setup;
             g_readySig = r->sig;
             g_readySha = r->sha;
-            RecordCheck();
             break;
         case Outcome::UpToDate:
+            g_last = Last::UpToDate;
+            Schedule(kDaySecs * 1000);
+            break;
         case Outcome::Rejected:
-            RecordCheck();
+            g_last = Last::Failed;
             Schedule(kDaySecs * 1000);
             break;
         case Outcome::NetFail:
+            g_last = Last::Failed;
             Schedule(kRetryMs);
             break;
         case Outcome::Aborted:
@@ -1077,6 +1098,8 @@ void OnResult(LPARAM lp) {
     }
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
+
+void OnProgress() { InvalidateRect(g_hwnd, nullptr, FALSE); }
 
 void StartInstall() {
     if (!g_on || !g_ready || g_installing || g_extracting || Elevated()) return;
@@ -1098,7 +1121,6 @@ bool OnInstall(WPARAM outcome) {
     if (outcome == kOthersBusy) g_busyNote = true;
     if (outcome == kRejected) {   // the download isn't what was verified: it goes, and nothing is installed
         Forget();
-        RecordCheck();
         Schedule(kDaySecs * 1000);
     }
     return false;   // other windows busy or the setup didn't start: the update stays ready
