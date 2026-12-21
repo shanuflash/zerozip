@@ -78,7 +78,9 @@ DisableReadyPage=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-SelectTasksLabel2=Select the additional tasks you would like Setup to perform while installing [name], then click Install.
+WizardSelectTasks=Ready to install
+SelectTasksDesc=ZeroZip {#AppVersion} goes to Program Files.
+SelectTasksLabel2=Click Install to start.
 
 [Tasks]
 Name: "menu"; Description: "Add 'Extract with ZeroZip' to the right-click menu"
