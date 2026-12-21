@@ -26,6 +26,7 @@
 #include "engine.h"
 #include "gfx.h"
 #include "resource.h"
+#include "update.h"
 
 namespace {
 
@@ -48,7 +49,7 @@ constexpr wchar_t kGlyphDownload[] = L"\xE896", kGlyphFolder[] = L"\xE8B7", kGly
 
 enum class Screen { Home, Reading, Ready, Running, End };
 enum class EndKind { Done, Stopped, Problem, CantOpen };
-enum Id { kNone, kBrowse, kChange, kCancel, kExtract, kPause, kStop, kOpen, kAnother, kResume, kRetry, kMenu, kPassword, kReveal, kUnlock };
+enum Id { kNone, kBrowse, kChange, kCancel, kExtract, kPause, kStop, kOpen, kAnother, kResume, kRetry, kMenu, kPassword, kReveal, kUnlock, kUpdates, kUpdate };
 enum class Kind { Primary, Ghost, Icon };
 enum class Tone { Good, Warn, Bad };
 
@@ -352,6 +353,16 @@ float DrawHome(float W) {
     else if (!g_menuNote.empty()) g_gfx.Text(g_menuNote, Font::Caption, R(kPad + 18, y + 32, w - 100, 16), t.warn);
     else g_gfx.Text(L"Extract with ZeroZip, on zips and RARs", Font::Caption, R(kPad + 18, y + 32, w - 100, 16), t.text2);
     Switch(kMenu, kPad + w - 18 - 40, y + 19, g_menu);
+    y += 60 + 12;
+    D2D1_RECT_F updates = R(kPad, y, w, 60);   // the whole row toggles the daily check
+    Card(updates);
+    g_hits.push_back({kUpdates, updates, !upd::Installing()});
+    float switchX = kPad + w - 18 - 40;
+    g_gfx.Text(L"Updates", Font::BodyStrong, R(kPad + 18, y + 10, w - 100, 20), t.text1);
+    g_gfx.Text(upd::Caption(), Font::Caption, R(kPad + 18, y + 32, w - 100, 16), upd::Ready() ? t.accent : t.text2);
+    Switch(kUpdates, switchX, y + 19, upd::On());
+    if (upd::Ready())
+        Button(kUpdate, switchX - 14 - ButtonWidth(L"Update", Kind::Primary), y + 12, L"Update", Kind::Primary, !upd::Installing());
     y += 60;
     if (g_drives.empty()) return y;
     y += 12;
@@ -969,8 +980,9 @@ void Animate() {
 }
 
 void StartRun() {
-    if (g_running || g_reading > 0) return;
+    if (g_running || g_reading > 0 || upd::Installing()) return;
     g_running = true;
+    upd::SetExtracting(true);
     g_paused = false;
     g_prog = Progress();
     g_samples.clear();
@@ -1016,6 +1028,7 @@ void OnDone(RunResult* r) {
     ShutdownBlockReasonDestroy(g_hwnd);
     Pull();
     g_running = false;
+    upd::SetExtracting(false);
     g_paused = false;
     SetTaskbar(r->ok || r->stopped ? TBPF_NOPROGRESS : TBPF_ERROR, 1, 1);
     if (r->ok) {
@@ -1104,6 +1117,10 @@ void Click(int id) {
             break;
         case kUnlock:
             if (Locked() && !g_password.empty()) Read(g_a.zip, g_a.dest, true);
+            break;
+        case kUpdates: upd::SetOn(!upd::On()); break;
+        case kUpdate:
+            if (!g_running) upd::StartInstall();
             break;
         case kMenu:
             g_menuNote.clear();
@@ -1304,6 +1321,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_TIMER:
             if (wp == kCaret) g_caretOn = !g_caretOn;
+            if (wp == upd::kTimer) {
+                upd::OnTimer();
+                return 0;
+            }
             if (wp == kTick && g_running) {
                 Pull();
                 Animate();
@@ -1318,6 +1339,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_APP_MENU:
             OnMenuSwitched(MenuResult(wp));
+            return 0;
+        case upd::kMsgResult:
+            upd::OnResult(lp);
+            return 0;
+        case upd::kMsgInstall:
+            if (upd::OnInstall(wp)) PostMessageW(hwnd, WM_CLOSE, 0, 0);   // the setup is running: step aside for it
             return 0;
         case WM_CLOSE:
             if (g_running) {
@@ -1405,6 +1432,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     LoadDrives();
     LoadMenu();
+    upd::Init(g_hwnd);
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     MSG m;

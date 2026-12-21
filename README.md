@@ -41,6 +41,22 @@ The switch on the first screen adds **Extract with ZeroZip** to the right-click 
 
 The installer's "Add 'Extract with ZeroZip' to the right-click menu" box, which is ticked by default, turns the switch on. Updating ZeroZip keeps the entry as it was.
 
+## Updates
+
+About a minute after it starts, and then at most once a day, ZeroZip asks GitHub for the latest release (one HTTPS request to `api.github.com`). The request carries no information about you or your PC, only the usual network address and the name `ZeroZip-update-check`. Nothing is sent when you turn the check off.
+
+If the release is newer, ZeroZip downloads its setup to `%LOCALAPPDATA%\ZeroZip\Updates` and the **Updates** row on the first screen says "ZeroZip x.y.z is ready". Nothing is installed until you press **Update**, which runs the setup (it asks for admin) and restarts ZeroZip. Nothing is checked, downloaded or installed while a zip is being extracted.
+
+- **Turn it off:** the switch on the Updates row. That also deletes a downloaded update. The setting is `CheckUpdates` (0 or 1) in `HKCU\Software\ZeroZip`.
+- **How it's verified:** a download is kept only if all of these hold, and otherwise it is deleted and nothing is installed:
+  1. its SHA-256 is the digest GitHub lists for the file;
+  2. its signature (`ZeroZip-<version>-setup.exe.sig`, ECDSA P-256 over the file's SHA-256) matches the public key built into ZeroZip, so a file from anywhere else is refused even with a matching digest;
+  3. the version inside the setup is the release's version.
+
+  The hash and signature are checked again right before the setup starts.
+
+Releases are signed with `tools/sign-release.ps1` (Windows PowerShell, nothing to install). `-NewKey <path>` makes the key pair and prints the public key for `src/update.cpp`; `-Sign <file> -Key <path>` writes `<file>.sig`. The private key stays out of the repo.
+
 ## How it works
 
 A zip stores its files one after another, with an index at the end. ZeroZip:
@@ -155,6 +171,9 @@ Test switches, read from the environment:
 |---|---|
 | `ZEROZIP_TEST_PUNCH_OVER=<bytes>` | Files at least this big use hole-punch mode, so it can be tested on a drive with plenty of space. |
 | `ZEROZIP_TEST_PASSWORD=<text>` | The password `zztest` gives to `plan` and `run`. |
+| `ZEROZIP_UPDATE_API=<url>` | Where the update check looks instead of GitHub, e.g. `http://127.0.0.1:8000`, which serves `/repos/shanuflash/zerozip/releases/latest` and `/releases/download/<tag>/<file>`. Plain http is accepted for 127.0.0.1 and localhost only. Downloads still have to pass the signature check. |
+| `ZEROZIP_UPDATE_DELAY_MS=<ms>` | The first check this long after start, ignoring the once-a-day limit. |
+| `ZEROZIP_UPDATE_LOG=<file>` | Appends what the updater did and why it refused something. |
 
 `tests/make_e2e_zip.py` builds a game-like zip, about 2.4 GB with `--big`, for trying the app by hand.
 
@@ -167,6 +186,8 @@ src/gfx.*         Direct2D / DirectWrite drawing in the ZeroZip style, with the 
 src/main.cpp      the window, its screens and input, and the engine on a worker thread
 src/shell.cpp     ZeroZipShell.dll, the Windows 11 right-click entry
 installer/        the Inno Setup script for the installer
+src/update.*      the daily update check, the download and its verification, starting the setup
+tools/            sign-release.ps1, which signs release setups
 third_party/      zstd (decoder), miniz (inflate) and UnRAR
 tests/            engine tests
 assets/           the icon, the script that draws it, the fonts, and the menu package

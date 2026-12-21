@@ -1,0 +1,38 @@
+// ZeroZip's self-updater. Once a day, a worker thread asks GitHub for the latest release and, if it
+// is newer, downloads its setup and signature to %LOCALAPPDATA%\ZeroZip\Updates and verifies them.
+// The window only shows the result (a ready update and an Update button) and starts the install.
+// Everything here is called on the UI thread; the network work never is.
+#pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <string>
+
+namespace upd {
+
+constexpr UINT kMsgResult = WM_APP + 40;    // a check finished: lParam is the result, handed to OnResult
+constexpr UINT kMsgInstall = WM_APP + 41;   // starting the setup finished: wParam is handed to OnInstall
+constexpr UINT_PTR kTimer = 0x5A01;         // the check timer; WM_TIMER with this id goes to OnTimer
+
+// Reads the CheckUpdates setting, cleans up old downloads and schedules the first check.
+void Init(HWND hwnd);
+
+// True while a run is extracting: nothing is checked, downloaded or installed then.
+void SetExtracting(bool extracting);
+
+bool On();                 // the CheckUpdates setting
+void SetOn(bool on);       // turns it on or off; off also forgets a downloaded update
+bool Checking();           // a check or download is going on
+bool Ready();              // a newer version is downloaded and verified
+bool Installing();         // the setup is being started (the admin prompt may be up)
+std::wstring ReadyVersion();   // "2.1.0" while Ready()
+std::wstring Caption();        // the line under "Updates" on the home screen
+
+void OnTimer();
+void OnResult(LPARAM result);
+void StartInstall();       // checks the download again, then runs its setup elevated
+bool OnInstall(WPARAM outcome);   // true when the setup is running and the app should close
+
+}  // namespace upd

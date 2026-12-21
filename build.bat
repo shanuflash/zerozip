@@ -60,7 +60,7 @@ copy /y assets\package\* build\package >nul || exit /b 1
 "%WindowsSdkVerBinPath%x64\makeappx.exe" pack /d build\package /p build\ZeroZip.msix /nv /o >nul || exit /b 1
 
 rc /nologo /fo build\zerozip.res src\zerozip.rc || exit /b 1
-cl %CFLAGS% /Fobuild\ src\main.cpp src\gfx.cpp src\engine.cpp src\zipcrypt.cpp build\zerozip.res build\deps.lib build\unrar.lib /Fe:ZeroZip.exe ^
+cl %CFLAGS% /Fobuild\ src\main.cpp src\gfx.cpp src\engine.cpp src\zipcrypt.cpp src\update.cpp build\zerozip.res build\deps.lib build\unrar.lib /Fe:ZeroZip.exe ^
    /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF user32.lib ole32.lib shell32.lib shlwapi.lib dwmapi.lib advapi32.lib ^
    d2d1.lib dwrite.lib kernel32.lib bcrypt.lib || exit /b 1
 echo Built ZeroZip.exe
