@@ -42,7 +42,7 @@ constexpr double GiB = 1024.0 * 1024 * 1024;
 constexpr wchar_t kRunningMutex[] = L"ZeroZip.Running.{25DF0DBC-E33E-4208-B769-5F26377CC0CC}";   // the installer's AppMutex
 
 // Segoe Fluent Icons / Segoe MDL2 Assets
-constexpr wchar_t kGlyphDownload[] = L"\xE896", kGlyphFolder[] = L"\xE8B7", kGlyphDrive[] = L"\xEDA2",
+constexpr wchar_t kGlyphFolder[] = L"\xE8B7", kGlyphDrive[] = L"\xEDA2",
                   kGlyphCheck[] = L"\xE73E", kGlyphError[] = L"\xEB90", kGlyphWarning[] = L"\xE7BA",
                   kGlyphPause[] = L"\xE769", kGlyphPlay[] = L"\xE768",
                   kGlyphClose[] = L"\xE711", kGlyphKey[] = L"\xE192", kGlyphEye[] = L"\xE7B3", kGlyphEyeOff[] = L"\xED1A";
@@ -152,9 +152,9 @@ std::wstring Compact(const std::wstring& path, float width) {
     return out;
 }
 
-// "C:" reads better as "C Drive".
+// A drive as "C:".
 std::wstring DriveName(const std::wstring& vol) {
-    if (vol.size() >= 2 && vol[1] == L':') return std::wstring(1, wchar_t(towupper(vol[0]))) + L" Drive";
+    if (vol.size() >= 2 && vol[1] == L':') return std::wstring(1, wchar_t(towupper(vol[0]))) + L":";
     return vol.empty() ? L"the drive" : vol;
 }
 
@@ -329,49 +329,61 @@ float DrawLock(float x, float y, float w) {
 float DrawHome(float W) {
     const Theme& t = g_gfx.theme;
     float w = W - 2 * kPad;
-    D2D1_RECT_F in = Card(R(kPad, kPad, w, 196));
-    g_gfx.Stroke(D2D1::RectF(in.left + 8, in.top + 8, in.right - 8, in.bottom - 8), t.dashed, 8, 1, true);
-    float cx = kPad + w / 2, y = kPad + 28;
-    D2D1_RECT_F tile = R(cx - 26, y, 52, 52);
-    g_gfx.Fill(tile, t.accentTint, 15);
-    g_gfx.Stroke(tile, t.accentLine, 15);
-    g_gfx.Text(kGlyphDownload, Font::Icon28, R(tile.left, y + 11, 52, 32), t.accent, Align::Center);
-    g_gfx.Text(L"Drop a zip or RAR here", Font::Subtitle, R(kPad, y + 64, w, 28), t.text1, Align::Center);
+    // The dashed area is the drop zone itself.
+    constexpr float zoneH = 176;
+    g_gfx.Stroke(R(kPad, kPad, w, zoneH), t.dashed, 14, 1.5f, true);
+    float cx = kPad + w / 2, y = kPad + 36;
+    g_gfx.Text(L"Drop a zip or RAR here", Font::Subtitle, R(kPad, y, w, 28), t.text1, Align::Center);
+    g_gfx.Text(L"It's deleted as it unpacks, so it fits on a nearly full drive.", Font::Body, R(kPad + 12, y + 34, w - 24, 20), t.text2,
+               Align::Center);
     std::wstring choose = L"Choose file";
-    Button(kBrowse, cx - ButtonWidth(choose, Kind::Primary) / 2, y + 104, choose, Kind::Primary);
-    y = kPad + 196 + 12;
-    D2D1_RECT_F menu = R(kPad, y, w, 60);   // the whole row toggles it
-    Card(menu);
-    g_hits.push_back({kMenu, menu, !g_menuBusy});
-    g_gfx.Text(L"Right-click menu", Font::BodyStrong, R(kPad + 18, y + 10, w - 100, 20), t.text1);
-    if (g_menuBusy) g_gfx.Text(L"Waiting for Windows\u2026", Font::Caption, R(kPad + 18, y + 32, w - 100, 16), t.text2);
-    else if (!g_menuNote.empty()) g_gfx.Text(g_menuNote, Font::Caption, R(kPad + 18, y + 32, w - 100, 16), t.warn);
-    else g_gfx.Text(L"Extract with ZeroZip, on zips and RARs", Font::Caption, R(kPad + 18, y + 32, w - 100, 16), t.text2);
-    Switch(kMenu, kPad + w - 18 - 40, y + 19, g_menu);
-    y += 60 + 12;
-    D2D1_RECT_F updates = R(kPad, y, w, 60);   // the whole row toggles the daily check
-    Card(updates);
-    g_hits.push_back({kUpdates, updates, !upd::Installing()});
+    Button(kBrowse, cx - ButtonWidth(choose, Kind::Primary) / 2, y + 72, choose, Kind::Primary);
+    y = kPad + zoneH + 16;
+
+    // Right-click menu and Updates share one card; each row toggles its own switch.
+    constexpr float rowH = 64;
+    Card(R(kPad, y, w, 2 * rowH + 1));
     float switchX = kPad + w - 18 - 40;
-    g_gfx.Text(L"Updates", Font::BodyStrong, R(kPad + 18, y + 10, w - 100, 20), t.text1);
-    g_gfx.Text(upd::Caption(), Font::Caption, R(kPad + 18, y + 32, w - 100, 16), upd::Ready() ? t.accent : t.text2);
-    Switch(kUpdates, switchX, y + 19, upd::On());
+    D2D1_RECT_F menu = R(kPad, y, w, rowH);   // the whole row toggles it
+    g_hits.push_back({kMenu, menu, !g_menuBusy});
+    g_gfx.Text(L"Right-click menu", Font::BodyStrong, R(kPad + 18, y + 13, w - 100, 20), t.text1);
+    if (g_menuBusy) g_gfx.Text(L"Waiting for Windows…", Font::Caption, R(kPad + 18, y + 34, w - 100, 16), t.text2);
+    else if (!g_menuNote.empty()) g_gfx.Text(g_menuNote, Font::Caption, R(kPad + 18, y + 34, w - 100, 16), t.warn);
+    else g_gfx.Text(L"\"Extract with ZeroZip\" on zips and RARs", Font::Caption, R(kPad + 18, y + 34, w - 100, 16), t.text2);
+    Switch(kMenu, switchX, y + (rowH - 22) / 2, g_menu);
+    y += rowH;
+    g_gfx.Line({kPad + 1, y}, {kPad + w - 1, y}, t.cardLine);
+    y += 1;
+    D2D1_RECT_F updates = R(kPad, y, w, rowH);   // the whole row toggles the daily check
+    g_hits.push_back({kUpdates, updates, !upd::Installing()});
+    g_gfx.Text(L"Updates", Font::BodyStrong, R(kPad + 18, y + 13, w - 100, 20), t.text1);
+    g_gfx.Text(upd::Caption(), Font::Caption, R(kPad + 18, y + 34, w - 100, 16), upd::Ready() ? t.accent : t.text2);
+    Switch(kUpdates, switchX, y + (rowH - 22) / 2, upd::On());
     if (upd::Ready())
-        Button(kUpdate, switchX - 14 - ButtonWidth(L"Update", Kind::Primary), y + 12, L"Update", Kind::Primary, !upd::Installing());
-    y += 60;
+        Button(kUpdate, switchX - 14 - ButtonWidth(L"Update", Kind::Primary), y + (rowH - kButtonH) / 2, L"Update", Kind::Primary,
+               !upd::Installing());
+    y += rowH;
     if (g_drives.empty()) return y;
+
+    // The drives: quiet bars, amber only when one is nearly full.
     y += 12;
-    float h = 12 + float(g_drives.size()) * 46 + 2;
+    constexpr float driveH = 62;
+    float h = float(g_drives.size()) * driveH + float(g_drives.size() - 1);
     Card(R(kPad, y, w, h));
-    float ry = y + 14, bx = kPad + 46, bw = w - 46 - 18;
-    for (auto& d : g_drives) {
+    float ry = y, bx = kPad + 18, bw = w - 36;
+    for (size_t i = 0; i < g_drives.size(); i++) {
+        const Drive& d = g_drives[i];
+        if (i) {
+            g_gfx.Line({kPad + 1, ry}, {kPad + w - 1, ry}, t.cardLine);
+            ry += 1;
+        }
         float used = 1 - float(double(d.free) / double(d.total));
-        g_gfx.Text(kGlyphDrive, Font::Icon16, R(kPad + 18, ry + 2, 18, 18), t.text2);
-        g_gfx.Text(d.name, Font::BodyStrong, R(bx, ry, 140, 20), t.text1);
-        g_gfx.Text(Fmt(double(d.free)) + L" free of " + Fmt(double(d.total)), Font::Caption, R(bx, ry + 2, bw, 16), t.text2, Align::Right);
-        g_gfx.Fill(R(bx, ry + 26, bw, 4), t.track, 2);
-        g_gfx.Fill(R(bx, ry + 26, std::max(4.f, bw * used), 4), used > .9f ? t.warn : t.accent, 2);
-        ry += 46;
+        bool low = double(d.free) < double(d.total) * .1;
+        g_gfx.Text(d.name, Font::Body, R(bx, ry + 12, 140, 20), t.text1);
+        g_gfx.Text(Fmt(double(d.free)) + L" free of " + Fmt(double(d.total)), Font::Caption, R(bx, ry + 14, bw, 16), t.text2, Align::Right);
+        g_gfx.Fill(R(bx, ry + 40, bw, 6), D2D1::ColorF(1, 1, 1, .06f), 3);
+        g_gfx.Fill(R(bx, ry + 40, std::max(6.f, bw * used), 6), low ? t.warn : D2D1::ColorF(1, 1, 1, .22f), 3);
+        ry += driveH;
     }
     return y + h;
 }
