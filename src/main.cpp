@@ -37,6 +37,7 @@ constexpr UINT_PTR kAnim = 2;                  // busy bar while a zip is read
 constexpr UINT_PTR kCaret = 3;                 // the password field's caret blinking
 constexpr size_t kMaxPassword = 256;
 constexpr double GiB = 1024.0 * 1024 * 1024;
+constexpr wchar_t kRunningMutex[] = L"ZeroZip.Running.{25DF0DBC-E33E-4208-B769-5F26377CC0CC}";   // the installer's AppMutex
 
 // Segoe Fluent Icons / Segoe MDL2 Assets
 constexpr wchar_t kGlyphDownload[] = L"\xE896", kGlyphFolder[] = L"\xE8B7", kGlyphDrive[] = L"\xEDA2",
@@ -649,10 +650,11 @@ void LoadDrives() {
     }
 }
 
-// Windows 11 only puts an app's entry at the top of the right-click menu if it comes from
-// an app package. ZeroZip installs a small unsigned one that points Explorer at
-// ZeroZipShell.dll; an unsigned package takes admin to install, so turning the menu on asks
-// once, and turning it off doesn't. Windows 10 gets a plain registry entry.
+// Windows 11 only puts an app's entry at the top of the right-click menu if it comes from an
+// app package. ZeroZip installs a small unsigned one (ZeroZip.msix) whose external location is the
+// folder ZeroZip.exe is in, where ZeroZipShell.dll sits too. An unsigned package takes admin to
+// register, so the installer does it, and turning the menu on from the app asks once; turning it
+// off doesn't. Windows 10 gets a plain registry entry.
 // Both are for this user only, and go on zips whichever app owns them.
 const wchar_t* const kMenuTypes[] = {L".zip", L".z01", L".001", L".rar"};   // zips, the first part of a split one, and RARs
 
@@ -675,6 +677,13 @@ std::wstring ExePath() {
         if (n < s.size()) return s.substr(0, n);
         s.resize(s.size() * 2);
     }
+}
+
+// The folder ZeroZip is installed in: ZeroZipShell.dll and ZeroZip.msix are next to the exe.
+std::wstring InstallDir() {
+    std::wstring s = ExePath();
+    size_t slash = s.find_last_of(L'\\');
+    return slash == std::wstring::npos ? s : s.substr(0, slash);
 }
 
 std::wstring MenuCommand() { return L"\"" + ExePath() + L"\" \"%1\""; }
@@ -719,60 +728,6 @@ std::wstring MenuPackage() {
     return names[0];
 }
 
-// The package points Explorer at this folder: the DLL, and a copy of ZeroZip.exe for it to
-// fall back on. It's where per-user apps install; Windows won't use a folder straight
-// under AppData\Local for this.
-std::wstring MenuFolder() {
-    PWSTR programs = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_UserProgramFiles, KF_FLAG_CREATE, nullptr, &programs))) return {};
-    std::wstring dir = std::wstring(programs) + L"\\ZeroZip";
-    CoTaskMemFree(programs);
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return dir;
-}
-
-// The package file is only needed while it installs.
-std::wstring PackageFile() {
-    wchar_t temp[MAX_PATH + 1];
-    return GetTempPathW(MAX_PATH + 1, temp) ? std::wstring(temp) + L"ZeroZip-menu.msix" : std::wstring();
-}
-
-// The DLL reads this to find ZeroZip wherever it is now.
-void SavePath() {
-    std::wstring exe = ExePath();
-    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\ZeroZip", L"Path", REG_SZ, exe.c_str(), DWORD((exe.size() + 1) * sizeof(wchar_t)));
-}
-
-bool WriteResource(int id, const std::wstring& path) {
-    HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
-    HGLOBAL mem = res ? LoadResource(nullptr, res) : nullptr;
-    const void* data = mem ? LockResource(mem) : nullptr;
-    DWORD size = res ? SizeofResource(nullptr, res) : 0;
-    if (!data) return false;
-    {
-        HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-        std::vector<uint8_t> have(size);
-        DWORD got = 0;
-        bool same = f != INVALID_HANDLE_VALUE && GetFileSize(f, nullptr) == size && ReadFile(f, have.data(), size, &got, nullptr) &&
-                    got == size && memcmp(have.data(), data, size) == 0;
-        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-        if (same) return true;
-    }
-    auto write = [&] {
-        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f == INVALID_HANDLE_VALUE) return false;
-        DWORD wrote = 0;
-        bool ok = WriteFile(f, data, size, &wrote, nullptr) && wrote == size;
-        CloseHandle(f);
-        return ok;
-    };
-    if (write()) return true;
-    // Explorer may have the old DLL loaded. A loaded file can still be renamed out of the
-    // way, to a name of its own in case an earlier one is still loaded too.
-    std::wstring old = path + L"." + std::to_wstring(GetTickCount64()) + L".old";
-    return MoveFileExW(path.c_str(), old.c_str(), 0) && write();
-}
-
 std::wstring Quoted(const std::wstring& s) {   // for PowerShell
     std::wstring out = L"'";
     for (wchar_t c : s) out += c == L'\'' ? L"''" : std::wstring(1, c);
@@ -795,8 +750,13 @@ DWORD PowerShell(const std::wstring& script) {
     return code;
 }
 
-// The admin half of turning it on, run as `ZeroZip.exe --add-menu <folder> <package>`.
-int AddMenuPackage(const std::wstring& dir, const std::wstring& package) {
+// The admin half of turning it on, run as `ZeroZip.exe --add-menu <folder> <package>`. The
+// installer runs the same command, already elevated. On Windows 10 there is no package, and the
+// same switch just writes the registry entries (the arguments are ignored).
+int AddMenuPackage(std::wstring dir, std::wstring package) {
+    if (!Windows11()) return SetMenu(true) ? 0 : 1;
+    if (dir.empty()) dir = InstallDir();
+    if (package.empty()) package = dir + L"\\ZeroZip.msix";
     return int(PowerShell(L"Add-AppxPackage -Path " + Quoted(package) + L" -ExternalLocation " + Quoted(dir) + L" -AllowUnsigned"));
 }
 
@@ -808,12 +768,10 @@ MenuResult SwitchModernMenu(bool on) {
         std::wstring name = MenuPackage();
         return name.empty() || PowerShell(L"Remove-AppxPackage -Package " + Quoted(name)) == 0 ? kMenuDone : kMenuFailed;
     }
-    std::wstring dir = MenuFolder(), package = PackageFile(), exe = ExePath(), copy = dir + L"\\ZeroZip.exe";
-    if (dir.empty() || package.empty() || !WriteResource(IDR_SHELL_DLL, dir + L"\\ZeroZipShell.dll") ||
-        !WriteResource(IDR_SHELL_PACKAGE, package))
-        return kMenuFailed;
-    if (lstrcmpiW(exe.c_str(), copy.c_str()) != 0) CopyFileW(exe.c_str(), copy.c_str(), FALSE);
-    SavePath();
+    std::wstring dir = InstallDir(), package = dir + L"\\ZeroZip.msix", exe = ExePath();
+    if (GetFileAttributesW(package.c_str()) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW((dir + L"\\ZeroZipShell.dll").c_str()) == INVALID_FILE_ATTRIBUTES)
+        return kMenuFailed;   // not the installed copy
     std::wstring args = L"--add-menu \"" + dir + L"\" \"" + package + L"\"";
     SHELLEXECUTEINFOW run{sizeof run};
     run.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
@@ -829,7 +787,6 @@ MenuResult SwitchModernMenu(bool on) {
         GetExitCodeProcess(run.hProcess, &code);
         CloseHandle(run.hProcess);
     }
-    DeleteFileW(package.c_str());
     if (!started) return error == ERROR_CANCELLED ? kMenuCancelled : kMenuFailed;
     return code == 0 ? kMenuDone : kMenuFailed;
 }
@@ -842,29 +799,14 @@ void OnMenuSwitched(MenuResult r) {
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
-// If the menu is on, it's pointed at this exe, so moving or updating ZeroZip doesn't break it.
+// If the menu is on, it's pointed at this install. The installer registers a newer package
+// when it updates ZeroZip; if that was skipped, the switch can bring it up to date.
 void LoadMenu() {
     g_modernMenu = Windows11();
     if (g_modernMenu) {
         std::wstring package = MenuPackage();
         g_menu = !package.empty();
-        if (g_menu) {
-            SavePath();
-            // A newer DLL replaces the old one without asking. A newer package needs the
-            // admin prompt again, so that's left to the user.
-            std::wstring dir = MenuFolder();
-            if (!dir.empty()) {
-                WriteResource(IDR_SHELL_DLL, dir + L"\\ZeroZipShell.dll");
-                WIN32_FIND_DATAW f;   // old DLLs moved aside, once Explorer has let go of them
-                HANDLE find = FindFirstFileW((dir + L"\\ZeroZipShell.dll.*.old").c_str(), &f);
-                if (find != INVALID_HANDLE_VALUE) {
-                    do DeleteFileW((dir + L"\\" + f.cFileName).c_str());
-                    while (FindNextFileW(find, &f));
-                    FindClose(find);
-                }
-            }
-            if (package.rfind(L"ZeroZip_" ZEROZIP_PACKAGE_VERSION L"_", 0) != 0) g_menuNote = L"Turn it off and on to update it";
-        }
+        if (g_menu && package.rfind(L"ZeroZip_" ZEROZIP_PACKAGE_VERSION L"_", 0) != 0) g_menuNote = L"Turn it off and on to update it";
         for (const wchar_t* type : kMenuTypes) RegDeleteTreeW(HKEY_CURRENT_USER, MenuKey(type).c_str());   // would show up twice
         return;
     }
@@ -1421,7 +1363,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv && argc == 4 && lstrcmpW(argv[1], L"--add-menu") == 0) return AddMenuPackage(argv[2], argv[3]);
+    // Run by the installer and by the menu switch, and with no window. Not counted as ZeroZip running.
+    if (argv && argc >= 2 && lstrcmpW(argv[1], L"--add-menu") == 0) return AddMenuPackage(argc == 4 ? argv[2] : L"", argc == 4 ? argv[3] : L"");
+    // The installer waits for this to go away before it replaces ZeroZip.exe; it's released when the process ends.
+    CreateMutexW(nullptr, FALSE, kRunningMutex);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
     WNDCLASSEXW wc{sizeof wc};

@@ -6,7 +6,7 @@ A normal unzip needs free space for everything inside the zip, while the zip its
 
 ## Download
 
-[ZeroZip.exe](https://github.com/shanuflash/zerozip/releases/latest/download/ZeroZip.exe), the latest release. There's nothing to install: run it, then drop a zip on the window or on the exe.
+[ZeroZip-2.0.0-setup.exe](https://github.com/shanuflash/zerozip/releases/latest), the installer in the latest release. Run it, then drop a zip on the window or on the exe. It installs ZeroZip for all users in `C:\Program Files\ZeroZip`, adds a Start menu entry, and asks for admin once. The file name carries the version, so take the one under "Assets" on the release page.
 
 Or with winget:
 
@@ -14,16 +14,32 @@ Or with winget:
 winget install shanuflash.ZeroZip
 ```
 
-The exe isn't code-signed yet, so Windows SmartScreen may warn the first time: choose "More info", then "Run anyway".
+The installer isn't code-signed yet, so Windows SmartScreen may warn the first time: choose "More info", then "Run anyway".
+
+New versions are installed over the old one by running their installer; settings are kept.
+
+## Updating from 1.x
+
+Version 1 was a single exe you ran from wherever you kept it. Run the 2.0 installer and it takes over:
+
+- the old right-click entry is removed and, if you tick the box, put back pointing at the installed ZeroZip;
+- the old copies in `%LOCALAPPDATA%\Programs\ZeroZip` are deleted, and so is a per-user Start menu shortcut to the old exe;
+- your settings are kept.
+
+The old `ZeroZip.exe` itself is not touched, since the installer doesn't know where else you use it. Setup tells you where it was, and you can delete it. If Setup is approved by a different admin account than yours, it changes that account's settings and right-click entry instead.
+
+## Uninstalling
+
+Use **Settings > Apps > Installed apps**, or run `unins000.exe` in the install folder. Uninstalling removes the program files, the Start menu entry and the right-click entry (for every user on Windows 11), plus the settings and `%LOCALAPPDATA%\ZeroZip` of the account that runs it. The `.zerozip` resume files next to your archives are left alone.
 
 ## Right-click menu
 
 The switch on the first screen adds **Extract with ZeroZip** to the right-click menu of zip files and split zips (any part on Windows 11, the first part on Windows 10), for your Windows account only. It sits next to WinRAR or 7-Zip without changing which app opens zips.
 
-- **Windows 11:** the entry is at the top of the menu. Windows only allows that for an app package, so ZeroZip installs a small one (`assets/package`) that points Explorer at `ZeroZipShell.dll` in `%LOCALAPPDATA%\Programs\ZeroZip`. The package isn't signed, so turning the switch on asks for admin once. Turning it off doesn't.
+- **Windows 11:** the entry is at the top of the menu. Windows only allows that for an app package, so ZeroZip comes with a small one (`assets/package`, installed as `ZeroZip.msix`) that points Explorer at `ZeroZipShell.dll` in the install folder. The package isn't signed, so adding it takes admin: the installer's box does it as part of setup, and the switch on the first screen asks once. Turning it off doesn't.
 - **Windows 10:** the entry is a plain registry entry, with no admin needed.
 
-Moving or updating ZeroZip.exe doesn't break the entry. Turn the switch off before deleting ZeroZip for good.
+The installer's "Add 'Extract with ZeroZip' to the right-click menu" box, which is ticked by default, turns the switch on. Updating ZeroZip keeps the entry as it was.
 
 ## How it works
 
@@ -107,7 +123,7 @@ A RAR with encrypted file names can't be listed without its password. Links insi
 
 ## Requirements
 
-Windows 10 or 11 (x64). Nothing to install: ZeroZip is one exe of about 1 MB.
+Windows 10 or 11 (x64). The installer is about 2.5 MB; ZeroZip.exe itself is about 1 MB.
 
 The window is drawn natively with Direct2D and DirectWrite, in ZeroZip's own dark look with the Geist fonts built in. It looks the same on Windows 10 and 11.
 
@@ -117,11 +133,13 @@ Not done yet: screen readers can't read the window, and High Contrast themes are
 
 ## Building
 
-Needs Visual Studio 2022 or newer with the C++ desktop workload, which includes the Windows SDK (for `makeappx`, which packs the right-click menu package).
+Needs Visual Studio 2022 or newer with the C++ desktop workload, which includes the Windows SDK (for `makeappx`, which packs the right-click menu package). The installer also needs [Inno Setup](https://jrsoftware.org/isinfo.php) 6.7 or newer.
 
 ```bat
 build.bat          :: builds ZeroZip.exe
 build.bat test     :: builds the engine test driver, build\zztest.exe
+build.bat setup    :: builds everything, then the installer, build\ZeroZip-<version>-setup.exe
+build.bat setup prebuilt   :: only the installer, from the ZeroZip.exe, build\ZeroZipShell.dll and build\ZeroZip.msix already built (for signed files)
 ```
 
 Tests, which need Python 3 with `pip install zstandard`:
@@ -148,6 +166,7 @@ src/zipcrypt.*    ZipCrypto and WinZip AES decryption (Windows CNG)
 src/gfx.*         Direct2D / DirectWrite drawing in the ZeroZip style, with the embedded fonts
 src/main.cpp      the window, its screens and input, and the engine on a worker thread
 src/shell.cpp     ZeroZipShell.dll, the Windows 11 right-click entry
+installer/        the Inno Setup script for the installer
 third_party/      zstd (decoder), miniz (inflate) and UnRAR
 tests/            engine tests
 assets/           the icon, the script that draws it, the fonts, and the menu package
