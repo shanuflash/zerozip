@@ -62,7 +62,8 @@ jobs:
           python-version: '3.12'
 
       # Pinned and hash-checked (tests/requirements.txt: the win_amd64 cp312 wheel).
-      - run: python -m pip install --require-hashes --only-binary=:all: -r tests/requirements.txt
+      - run: |
+          python -m pip install --require-hashes --only-binary=:all: -r tests/requirements.txt
 
       - name: Build the test driver
         shell: cmd
