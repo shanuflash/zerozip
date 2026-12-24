@@ -3,7 +3,7 @@
 Needs the `zstandard` package. Run after `build.bat test`:
     python tests/run_tests.py
 """
-import ctypes, hashlib, hmac, os, random, shutil, struct, subprocess, tempfile, threading, warnings, zipfile, zlib
+import ctypes, hashlib, hmac, os, random, shutil, stat, struct, subprocess, tempfile, threading, warnings, zipfile, zlib
 
 import zstandard
 
@@ -357,6 +357,314 @@ def expect_tree(dest, expected):
             assert sha(got) == sha(data), "content differs: %s (%d vs %d bytes)" % (name, len(got), len(data))
     leftovers = [os.path.join(d, n) for d, _, fs in os.walk(dest) for n in fs if n.endswith(".zzpart")]
     assert not leftovers, leftovers
+
+
+def attributes(path):
+    return ctypes.windll.kernel32.GetFileAttributesW(ctypes.c_wchar_p(path))
+
+
+def long_path(p):
+    return "\\\\?\\" + os.path.abspath(p)
+
+
+def put(path, data):
+    os.makedirs(long_path(os.path.dirname(path)), exist_ok=True)
+    with open(long_path(path), "wb") as f:
+        f.write(data)
+
+
+def get(path):
+    with open(long_path(path), "rb") as f:
+        return f.read()
+
+
+def lost_tests(work, ok):
+    """Files a hole-punched run lost stay on record until the whole zip is done."""
+    work = os.path.join(work, "lost")
+    os.makedirs(work)
+    env = punch_env(1 << 20)
+    huge = noise(100 << 20, 71)   # over the 64 MB window, so zip data is freed before the check fails
+    small = {"Game/a.txt": b"first " * 1000, "Game/b.txt": b"second " * 1000}
+
+    def damaged(name, bads):
+        """A zip of the small files with damaged big ones after them; the run starts at the end."""
+        z = os.path.join(work, name)
+        write_zip(z, [(n, v, 0, 0) for n, v in small.items()] + [(n, huge, 0, 0) for n in bads])
+        with zipfile.ZipFile(z) as zf:
+            offsets = [zf.getinfo(n).header_offset for n in bads]
+        with open(z, "r+b") as f:
+            for n, off in zip(bads, offsets):
+                f.seek(off + 30 + len(n) + (5 << 20))
+                b = f.read(1)
+                f.seek(-1, 1)
+                f.write(bytes([b[0] ^ 1]))
+        return z, offsets
+
+    def marks(z):
+        raw = get(z + ".zerozip-lost")
+        return list(struct.unpack("<%dQ" % (len(raw) // 8), raw))
+
+    def lose(z, d, name):
+        code, out = run("run", z, d, env=env)
+        assert code == 1 and '"%s" was lost' % name in out and os.path.exists(z + ".zerozip-lost"), out
+
+    def cleared(z):
+        for p in (z, z + ".zerozip", z + ".zerozip-lost", z + ".zerozip-lost.tmp"):
+            assert not os.path.exists(p), p
+
+    none = 2 ** 64 - 1
+    z, (off,) = damaged("once.zip", ["Game/bad.bin"])
+    d = os.path.join(work, "once-out")
+    lose(z, d, "Game/bad.bin")
+    assert marks(z) == [off], marks(z)
+    code, out = run("run", z, d, "--stop-after", "1", env=env)
+    assert code == 3 and "lost  Game/bad.bin" in out, out
+    assert marks(z) == [none, off], marks(z)
+    code, out = run("plan", z, d, env=env)
+    assert code == 0 and "problems=0" in out and "lostCount=1" in out and "resuming=1" in out, out
+    code, out = run("run", z, d, env=env)
+    assert code == 0 and "lost  Game/bad.bin" in out and out.strip().endswith("done"), out
+    expect_tree(d, small)
+    cleared(z)
+    ok("a lost file is still known after a stop that came after it was skipped")
+
+    z, (off1, off2) = damaged("twice.zip", ["Game/bad1.bin", "Game/bad2.bin"])
+    d = os.path.join(work, "twice-out")
+    lose(z, d, "Game/bad2.bin")
+    lose(z, d, "Game/bad1.bin")
+    assert marks(z) == [off1, off2], marks(z)
+    code, out = run("plan", z, d, env=env)
+    assert "problems=0" in out and "lostCount=2" in out and "resuming=1" in out, out
+    code, out = run("run", z, d, "--stop-after", "2", env=env)
+    assert code == 3 and out.count("lost ") == 2 and marks(z) == [none, off2, off1], out
+    code, out = run("run", z, d, env=env)
+    assert code == 0 and "lost  Game/bad1.bin" in out and "lost  Game/bad2.bin" in out, out
+    expect_tree(d, small)
+    assert not os.path.exists(os.path.join(d, "Game", "bad1.bin"))
+    cleared(z)
+    ok("files lost in separate runs are all still reported at the end")
+
+    z, (off,) = damaged("old-marker.zip", ["Game/bad.bin"])
+    d = os.path.join(work, "old-marker-out")
+    lose(z, d, "Game/bad.bin")
+    with open(z + ".zerozip-lost", "r+b") as f:
+        f.truncate(8)   # what 2.2.0 wrote
+    code, out = run("plan", z, d, env=env)
+    assert "problems=0" in out and "lostCount=1" in out and "lost=Game/bad.bin" in out, out
+    code, out = run("run", z, d, env=env)
+    assert code == 0 and "lost  Game/bad.bin" in out, out
+    expect_tree(d, small)
+    cleared(z)
+    ok("an 8-byte marker from an older version still works")
+
+    z, _ = damaged("found.zip", ["Game/bad.bin"])
+    d = os.path.join(work, "found-out")
+    lose(z, d, "Game/bad.bin")
+    put(os.path.join(d, "Game", "bad.bin"), huge)   # the user got a good copy themselves
+    code, out = run("plan", z, d, env=env)
+    assert "problems=0" in out and "lostCount=0" in out, out
+    code, out = run("run", z, d, env=env)
+    assert code == 0 and "ok    Game/bad.bin" in out and "lost " not in out, out
+    expect_tree(d, dict(small, **{"Game/bad.bin": huge}))
+    cleared(z)
+    ok("a lost file since put in the folder counts as verified")
+
+    # A failure before any zip data is freed: a folder in the way of the temp file.
+    z = os.path.join(work, "intact.zip")
+    write_zip(z, [(n, v, 0, 0) for n, v in small.items()] + [("Game/big.bin", huge, 0, 0)])
+    d = os.path.join(work, "intact-out")
+    block = os.path.join(d, "Game", "big.bin.zzpart")
+    os.makedirs(block)
+    code, out = run("run", z, d, env=env)
+    assert code == 1 and "Couldn't create" in out, out
+    os.rmdir(block)
+    code, out = run("run", z, d, env=env)
+    assert code == 0 and "wrote Game/big.bin" in out and "lost " not in out, out
+    expect_tree(d, dict(small, **{"Game/big.bin": huge}))
+    cleared(z)
+    ok("a hole-punched file that failed before any of it was freed is extracted next time, not given up on")
+
+    # The power goes after a file is done and cut but before the marker is cleared; AE-2 has no CRC to tell by.
+    done = {"Sec/a.txt": b"a" * 5000, "Sec/z.bin": noise(200000, 78)}
+    z = os.path.join(work, "ae2.zip")
+    write_aes_zip(z, [(n, v, 0, 2, 3) for n, v in done.items()], b"s3cret")
+    with zipfile.ZipFile(z) as zf:
+        off = zf.getinfo("Sec/z.bin").header_offset
+    d = os.path.join(work, "ae2-out")
+    penv = dict(os.environ, ZEROZIP_TEST_PASSWORD="s3cret")
+    code, out = run("run", z, d, "--stop-after", "1", env=penv)
+    assert code == 3 and "wrote Sec/z.bin" in out and os.path.getsize(z) == off, out
+    put(z + ".zerozip-lost", struct.pack("<Q", off))
+    code, out = run("plan", z, d, env=penv)
+    assert "problems=0" in out and "lostCount=0" in out, out
+    code, out = run("run", z, d, env=penv)
+    assert code == 0 and "ok    Sec/z.bin" in out and "lost " not in out, out
+    expect_tree(d, done)
+    cleared(z)
+    ok("a finished file the marker still names isn't called lost, even with no CRC to check it by")
+
+    # Encrypted: the lost entry's encryption header is wiped, as if freed, and the marker names it as cut off.
+    pw = "s3cret"
+    enc = {"Sec/a.txt": b"a" * 5000, "Sec/gone.bin": noise(200000, 72), "Sec/b.txt": b"b" * 5000, "Sec/c.txt": b"c" * 100}
+    z = os.path.join(work, "enc.zip")
+    write_zipcrypto_zip(z, [(n, v, 0, False) for n, v in enc.items()], pw.encode())
+    with zipfile.ZipFile(z) as zf:
+        off = zf.getinfo("Sec/gone.bin").header_offset
+    d = os.path.join(work, "enc-out")
+    penv = dict(os.environ, ZEROZIP_TEST_PASSWORD=pw)
+    code, out = run("run", z, d, "--stop-after", "2", env=penv)
+    assert code == 3 and "wrote Sec/b.txt" in out, out
+    with open(z, "r+b") as f:
+        f.seek(off + 30 + len("Sec/gone.bin"))
+        f.write(bytes(12))
+    put(z + ".zerozip-lost", struct.pack("<Q", off))
+    code, out = run("run", z, d, "--stop-after", "3", env=penv)   # stops right after the skip
+    assert code == 3 and "lost  Sec/gone.bin" in out and marks(z) == [none, off], out
+    code, out = run("plan", z, d, env=penv)
+    assert "problems=0" in out and "lostCount=1" in out and "encrypted=1 passwordOk=1 badPassword=0" in out, out
+    code, out = run("run", z, d, env=penv)
+    assert code == 0 and "lost  Sec/gone.bin" in out and "wrote Sec/a.txt" in out, out
+    expect_tree(d, {n: v for n, v in enc.items() if n != "Sec/gone.bin"})
+    cleared(z)
+    ok("an encrypted zip with a lost file, stopped after the skip, resumes with the password")
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def existing_tests(work, ok):
+    """Files already in the folder are replaced, and the plan says so, or are kept under another name."""
+    work = os.path.join(work, "existing")
+    os.makedirs(work)
+    new = {"Game/diff.txt": b"new contents " * 100, "Game/same.txt": b"NEW!" * 500, "Game/ident.txt": b"unchanged" * 300,
+           "Game/fresh.txt": b"fresh"}
+    old = {"Game/diff.txt": b"old", "Game/same.txt": b"OLD!" * 500, "Game/ident.txt": new["Game/ident.txt"]}
+    both = dict(new, **{"Game/diff (old).txt": old["Game/diff.txt"], "Game/same (old).txt": old["Game/same.txt"]})
+
+    def setup(name, entries=None, have=old):
+        z = os.path.join(work, name + ".zip")
+        write_zip(z, entries or [(n, v, 8, 0) for n, v in new.items()])
+        d = os.path.join(work, name + "-out")
+        for n, v in have.items():
+            put(os.path.join(d, *n.split("/")), v)
+        return z, d
+
+    def exactly(d, expected):
+        expect_tree(d, expected)
+        found = sorted(os.path.relpath(os.path.join(r, n), d).replace(os.sep, "/") for r, _, fs in os.walk(d) for n in fs)
+        assert found == sorted(expected), found
+
+    z, d = setup("replace")
+    for flag in ((), ("--keep-old",)):
+        code, out = run("plan", z, d, *flag)
+        assert code == 0 and "replaced=1 same=2 lostCount=0" in out, out
+    code, out = run("run", z, d)
+    assert code == 0 and "ok    Game/ident.txt" in out, out
+    exactly(d, new)
+    ok("existing files: counted in the plan and replaced by default")
+
+    z, d = setup("keep")
+    code, out = run("run", z, d, "--keep-old")
+    assert code == 0 and "ok    Game/ident.txt" in out, out
+    exactly(d, both)
+    ok("keep old: differing files are renamed, identical ones aren't")
+
+    z, d = setup("taken", have=dict(old, **{"Game/diff (old).txt": b"an earlier one"}))
+    ro = os.path.join(d, "Game", "same.txt")
+    os.chmod(ro, stat.S_IREAD)
+    code, out = run("run", z, d, "--keep-old")
+    assert code == 0, out
+    kept = os.path.join(d, "Game", "same (old).txt")
+    exactly(d, dict(both, **{"Game/diff (old).txt": b"an earlier one", "Game/diff (old 2).txt": old["Game/diff.txt"]}))
+    assert attributes(kept) & 1 and not attributes(ro) & 1, (attributes(kept), attributes(ro))
+    os.chmod(kept, stat.S_IWRITE)
+    ok("keep old: a taken name gets the next number, and a read-only file stays read-only")
+
+    # 248 characters is the longest name an entry can have; "(old 2)" then has to shorten the stem.
+    plain = "n" * 244
+    paired = "p" * 242 + "\U0001F600"
+    names = [plain + ".txt", paired + ".txt"]
+    z, d = setup("long", [(n, b"new", 0, 0) for n in names],
+                 {k: v for n in names for k, v in ((n, n[:1].encode()), (n[:-4] + " (old).txt", b"taken"))})
+    code, out = run("run", z, d, "--keep-old")
+    assert code == 0, out
+    assert get(os.path.join(d, "n" * 243 + " (old 2).txt")) == b"n"
+    assert get(os.path.join(d, "p" * 242 + " (old 2).txt")) == b"p"   # the pair is left out, not split
+    assert all(get(os.path.join(d, n)) == b"new" for n in names)
+    ok("keep old: a long name is shortened without splitting a surrogate pair")
+
+    z, d = setup("damaged", [("a.txt", b"new contents", 0, 0, {"crc": 1})], {"a.txt": b"mine"})
+    code, out = run("run", z, d, "--keep-old")
+    assert code == 1 and "failed its check" in out, out
+    exactly(d, {"a.txt": b"mine"})
+    ok("keep old: a damaged entry leaves the file in the folder as it was")
+
+    z, d = setup("stop")
+    code, out = run("run", z, d, "--stop-after", "2", "--keep-old")
+    assert code == 3, out
+    code, out = run("plan", z, d, "--keep-old")
+    assert "resuming=1" in out and "problems=0" in out, out
+    code, out = run("run", z, d, "--keep-old")
+    assert code == 0, out
+    exactly(d, both)
+    ok("keep old: stop and resume")
+
+    z, d = setup("part")
+    put(os.path.join(d, "Game", "diff.txt.zzpart"), new["Game/diff.txt"])
+    code, out = run("run", z, d, "--keep-old")
+    assert code == 0 and "ok    Game/diff.txt" in out, out
+    exactly(d, both)
+    ok("keep old: a finished temp file is recovered without overwriting the file in the folder")
+
+    big_new, big_old = noise(3 << 20, 73), noise(2 << 20, 74)
+    z, d = setup("punch", [("a.bin", big_new, 0, 0)], {"a.bin": big_old})
+    code, out = run("plan", z, d, "--keep-old", env=punch_env(1 << 20))
+    assert "sparse=1" in out and "punchFiles=1" in out, out
+    code, out = run("run", z, d, "--keep-old", env=punch_env(1 << 20))
+    assert code == 0, out
+    exactly(d, {"a.bin": big_new, "a (old).bin": big_old})
+    ok("keep old: with a hole-punched file")
+
+    z, d = setup("space", [("a.bin", noise(6 << 20, 75), 0, 0)], {"a.bin": noise(4 << 20, 76)})
+    need = []
+    for flag in ((), ("--keep-old",)):
+        code, out = run("plan", z, d, *flag)
+        need.append(int(out.split("free=")[1].split()[0]) - int(out.split("minFree=")[1].split()[0]))
+    assert abs(need[1] - need[0] - (4 << 20)) < (256 << 10), need
+    ok("keep old: the plan doesn't count on the kept files' space")
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def existing_rar_tests(work, ok):
+    work = os.path.join(work, "existing-rar")
+    src = os.path.join(work, "src")
+    new = {"Game/diff.txt": b"new contents " * 100, "Game/same.txt": b"NEW!" * 500, "Game/ident.txt": b"unchanged" * 300,
+           "Game/pad.bin": noise(3 << 20, 77)}
+    old = {"Game/diff.txt": b"old", "Game/same.txt": b"OLD!" * 500, "Game/ident.txt": new["Game/ident.txt"]}
+    for n, v in new.items():
+        put(os.path.join(src, *n.split("/")), v)
+    for solid in ((), ("-s",)):
+        for keep in (False, True):
+            here = os.path.join(work, "%d%d" % (bool(solid), keep))
+            os.makedirs(here)
+            subprocess.run([RAR, "a", "-ep1", "-r", "-y", "-idq", "-v1m", *solid, os.path.join(here, "Game.rar"),
+                            os.path.join(src, "Game")], check=True, capture_output=True)
+            vols = sorted(os.path.join(here, f) for f in os.listdir(here))
+            assert len(vols) > 2, vols
+            d = os.path.join(here, "out")
+            for n, v in old.items():
+                put(os.path.join(d, *n.split("/")), v)
+            flag = ("--keep-old",) if keep else ()
+            code, out = run("plan", vols[0], d, *flag)
+            assert code == 0 and "replaced=1 same=2 lostCount=0" in out, out
+            code, out = run("run", vols[0], d, *flag)
+            assert code == 0 and "ok    Game\\ident.txt" in out, out   # UnRAR names use backslashes
+            expected = dict(new)
+            if keep:
+                expected.update({"Game/diff (old).txt": old["Game/diff.txt"], "Game/same (old).txt": old["Game/same.txt"]})
+            expect_tree(d, expected)
+            assert len(os.listdir(os.path.join(d, "Game"))) == len(expected), os.listdir(os.path.join(d, "Game"))
+            assert not any(os.path.exists(v) for v in vols)
+    ok("RAR, solid or not: existing files are replaced, or kept under another name")
+    shutil.rmtree(work, ignore_errors=True)
 
 
 def main():
@@ -1070,6 +1378,9 @@ def main():
     expect_tree(d, {"Ap/stored.bin": ap_data})
     ok("AES hole-punch with nothing to test: the authentication code is checked read-only before any zip data is freed")
 
+    lost_tests(work, ok)
+    existing_tests(work, ok)
+
     # RAR, made by WinRAR's own Rar.exe when it's installed
     if not os.path.exists(RAR):
         print("--  RAR tests skipped: WinRAR's Rar.exe isn't installed")
@@ -1253,6 +1564,8 @@ def main():
         assert code == 0 and "done" in out, out
         expect_tree(d, rar_expected)
         ok("RAR with BLAKE2 checksums")
+
+        existing_rar_tests(work, ok)
 
     shutil.rmtree(work, ignore_errors=True)
     print("\n%d groups passed" % passed)

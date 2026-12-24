@@ -6,7 +6,7 @@ A normal unzip needs free space for everything inside the zip, while the zip its
 
 ## Download
 
-[ZeroZip-2.0.0-setup.exe](https://github.com/shanuflash/zerozip/releases/latest), the installer in the latest release. Run it, then drop a zip on the window or on the exe. It installs ZeroZip for all users in `C:\Program Files\ZeroZip`, adds a Start menu entry, and asks for admin once. The file name carries the version, so take the one under "Assets" on the release page.
+[`ZeroZip-<version>-setup.exe`](https://github.com/shanuflash/zerozip/releases/latest), the installer in the latest release. Run it, then drop a zip on the window or on the exe. It installs ZeroZip for all users in `C:\Program Files\ZeroZip`, adds a Start menu entry, and asks for admin once. The file name carries the version, so take the one under "Assets" on the release page.
 
 Or with winget:
 
@@ -66,7 +66,7 @@ A zip stores its files one after another, with an index at the end. ZeroZip:
 3. Flushes the file to disk, and only then cuts that file's data off the end of the zip. The drive gets the space back immediately.
 4. Repeats, working towards the front, until the zip is empty. Then it deletes the zip.
 
-Files that are already in the destination folder, for example from a WinRAR run that ran out of space, are CRC-checked and kept instead of being written again.
+Files that are already in the destination folder, for example from a WinRAR run that ran out of space, are CRC-checked and kept instead of being written again. Ones that don't match are replaced. The plan says so before you start, and **Keep the old files** renames them instead (`config (old).ini`).
 
 ### Split zips
 
@@ -90,7 +90,7 @@ When a single file won't fit, and the zip and the folder are on the same NTFS or
 
 The trade-off is that the file's CRC can only be checked once its data is already gone. ZeroZip lists these files before you start and warns in the confirm step:
 
-- If one fails its check, or the PC loses power while it is being extracted, that one file is lost. ZeroZip says which one, skips it on the next run, and carries on with the rest.
+- If one fails its check, or the PC loses power while it is being extracted, that one file is lost. ZeroZip says which one, skips it on the next run, carries on with the rest, and says so again at the end.
 - A stop during such a file takes effect once the file is finished.
 
 FAT32 and exFAT drives can't free part of a file, so there the biggest file has to fit whole.
@@ -99,6 +99,7 @@ In an encrypted zip, ZeroZip first decrypts and checks one whole small file (up 
 
 ## Safety
 
+- A file of your own in the folder is only replaced when the plan has said so, and with **Keep the old files** it is renamed, never deleted.
 - A file's data is only removed from the zip after the file has been written, CRC-checked and flushed to disk. Hole-punch mode, above, is the one exception, and it is shown before you start.
 - New files are written as `*.zzpart`, then renamed into place and the folder is flushed. A finished `.zzpart` left behind by a crash is recovered on the next run.
 - Stopping, closing the window, a crash or a power cut leave a resumable state. Open the zip again and ZeroZip picks up where it stopped, in the same folder.

@@ -71,7 +71,12 @@ struct Analysis {
     // extracted, so a damaged one can't be recovered from the zip afterwards.
     size_t punchFiles = 0;
     std::vector<std::wstring> punchNames;
-    std::wstring lost;            // a file a previous run lost partway through; it is skipped
+    std::wstring lost;            // a file earlier runs lost partway through; it is skipped
+    size_t lostCount = 0;         // how many there are
+    // Files already in the folder that the run will write over: `replaced` certainly (another size, or
+    // no CRC to check by), `sameSize` only if they differ once checked. With keepOld they are renamed instead.
+    size_t replaced = 0, sameSize = 0;
+    std::vector<std::wstring> replaceNames;   // the first few of `replaced`
     bool encrypted = false;       // a password is needed: some files are encrypted, or a RAR's names are
     bool namesHidden = false;     // a RAR whose file names are encrypted: Analyze fails, and only this tells it from a real error
     bool passwordOk = false;      // the password given was checked and works
@@ -107,8 +112,10 @@ std::wstring ArchiveName(const std::wstring& path);
 // password, `passwordOk` or `badPassword` says whether it works. A RAR whose file names
 // are encrypted can't be listed without it: that returns false with `encrypted` and `namesHidden`
 // set (and `badPassword` if one was given), and `name` filled in. Any other false is a real error.
+//
+// `keepOld` plans for Run keeping the folder's own files (see Run), so their space isn't counted on.
 bool Analyze(const std::wstring& zip, const std::wstring& dest, Analysis& a, std::wstring& err,
-             const std::wstring& password = L"");
+             const std::wstring& password = L"", bool keepOld = false);
 
 class Extractor {
 public:
@@ -127,8 +134,10 @@ public:
     // when the whole zip was extracted and removed; false with an empty `err`
     // means it was stopped. An encrypted archive with no password, or a wrong one, fails
     // before anything is removed. The password is only held for the call, never saved.
+    // A file in the folder that doesn't match the archive's is replaced, or with `keepOld` renamed
+    // next to itself ("config (old).ini") once the new one is ready. It is not saved for a resume.
     bool Run(const std::wstring& zip, const std::wstring& dest, ProgressFn onProgress, LogFn onFile,
-             std::wstring& err, const std::wstring& password = L"");
+             std::wstring& err, const std::wstring& password = L"", bool keepOld = false);
 
     void Pause(bool on);
     // A file being extracted in hole-punch mode can't be stopped halfway, so a

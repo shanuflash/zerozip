@@ -862,20 +862,56 @@ bool WriteSidecar(const Archive& arc, const ZipIndex& idx, const std::wstring& d
     return true;
 }
 
-// Written before a file's zip data starts being freed and removed once the file
-// is done. If it is still there on the next run, that file was cut off midway.
-bool ReadLostMarker(const std::wstring& zip, uint64_t& offset) {
+// The lost-file marker, by local header offset. `at` is the entry whose zip data is being freed right
+// now: if it is still there on the next run, that file was cut off midway. `gone` are the ones already
+// given up on and skipped, kept until the whole run is done so later runs still know about them.
+// On disk: `at` (UINT64_MAX for none), then each of `gone`. 2.2.0 wrote and reads just the first.
+constexpr uint64_t kMaxMarks = 8ull << 20;
+
+struct LostMarks {
+    uint64_t at = UINT64_MAX;
+    std::vector<uint64_t> gone;
+    bool GivenUp(uint64_t off) const { return std::find(gone.begin(), gone.end(), off) != gone.end(); }
+    bool Has(uint64_t off) const { return off == at || GivenUp(off); }
+};
+
+LostMarks ReadLostMarks(const std::wstring& zip) {
+    LostMarks m;
     Handle h(CreateFileW(LostMarkerPath(zip).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr));
-    uint8_t b[8];
-    if (!h || !ReadAt(h.h, 0, b, 8)) return false;
-    offset = rd64(b);
-    return true;
+    if (!h) return m;
+    uint64_t size = FileSize(h.h);
+    if (size < 8 || size % 8 || size > kMaxMarks) return m;
+    std::vector<uint8_t> b(static_cast<size_t>(size));
+    if (!ReadAt(h.h, 0, b.data(), b.size())) return m;
+    m.at = rd64(b.data());
+    for (size_t i = 8; i < b.size(); i += 8) m.gone.push_back(rd64(b.data() + i));
+    return m;
 }
 
-bool WriteLostMarker(const std::wstring& zip, uint64_t offset) {
-    Handle h(CreateFileW(LostMarkerPath(zip).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN,
-                         nullptr));
-    return h && WriteAll(h.h, &offset, 8) && FlushFileBuffers(h.h);
+// Replaces the marker in one step, so a crash can't make it forget earlier losses; removes it
+// once there is nothing to remember.
+bool SaveLostMarks(const std::wstring& zip, const LostMarks& m, std::wstring& err) {
+    std::wstring path = LostMarkerPath(zip), tmp = path + L".tmp";
+    if (m.at == UINT64_MAX && m.gone.empty()) {
+        DeleteFileW(tmp.c_str());
+        DeleteFileW(path.c_str());
+        return true;
+    }
+    std::vector<uint64_t> b = {m.at};
+    b.insert(b.end(), m.gone.begin(), m.gone.end());
+    {
+        Handle h(CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr));
+        if (!h || !WriteAll(h.h, b.data(), b.size() * 8) || !FlushFileBuffers(h.h)) {
+            err = L"Couldn't save resume data next to the zip: " + ErrText(GetLastError());
+            return false;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        err = L"Couldn't save resume data next to the zip: " + ErrText(GetLastError());
+        return false;
+    }
+    FlushDir(ParentOf(path));
+    return true;
 }
 
 // Opens the archive `path` is part of, and its index: from the sidecar if a stopped
@@ -1050,16 +1086,16 @@ std::vector<std::wstring> KeepPaths(const Archive& arc) {
 
 constexpr uint64_t kTestMax = 256ull << 20;   // the biggest entry worth decrypting just to test a password
 
-// Whether a run will have to decrypt `e`: it is still in the zip and will be extracted. `lostAt` is the
-// offset of the entry a stopped run lost partway through, if any: its data was being freed, so even
-// its encryption header may be gone, and it is skipped rather than decrypted.
-bool NeedsPassword(const ZipEntry& e, uint64_t zipSize, uint64_t lostAt) {
-    return e.crypt && !e.isDir && !e.path.empty() && e.offset < zipSize && e.offset != lostAt && !MethodProblem(e);
+// Whether a run will have to decrypt `e`: it is still in the zip and will be extracted. `lost` are
+// the entries earlier runs lost partway through: their data was being freed, so even the encryption
+// header may be gone, and they are skipped rather than decrypted.
+bool NeedsPassword(const ZipEntry& e, uint64_t zipSize, const LostMarks& lost) {
+    return e.crypt && !e.isDir && !e.path.empty() && e.offset < zipSize && !lost.Has(e.offset) && !MethodProblem(e);
 }
 
-bool AnyEncrypted(const ZipIndex& idx, uint64_t zipSize, uint64_t lostAt) {
+bool AnyEncrypted(const ZipIndex& idx, uint64_t zipSize, const LostMarks& lost) {
     for (auto& e : idx.entries)
-        if (NeedsPassword(e, zipSize, lostAt)) return true;
+        if (NeedsPassword(e, zipSize, lost)) return true;
     return false;
 }
 
@@ -1069,18 +1105,18 @@ bool ProvesPassword(const ZipEntry& e) { return e.crypt == 2 || (e.crypt && e.si
 
 // The cheapest encrypted entry to decrypt in full as a test of the password: small, and with
 // something in it to check. Null if there is none, so a password can only be trusted so far.
-const ZipEntry* PickTest(const ZipIndex& idx, uint64_t zipSize, uint64_t lostAt) {
+const ZipEntry* PickTest(const ZipIndex& idx, uint64_t zipSize, const LostMarks& lost) {
     const ZipEntry* best = nullptr;
     const uint64_t testMax = TestMaxOverride(kTestMax);
     auto cost = [](const ZipEntry& e) { return std::max(e.csize, e.size); };
     for (auto& e : idx.entries) {
-        if (!NeedsPassword(e, zipSize, lostAt) || !ProvesPassword(e) || cost(e) > testMax) continue;
+        if (!NeedsPassword(e, zipSize, lost) || !ProvesPassword(e) || cost(e) > testMax) continue;
         if (!best || cost(e) < cost(*best)) best = &e;
     }
     return best;
 }
 
-bool TestZipPassword(Archive& arc, ZipIndex& idx, const std::wstring& dest, zipcrypt::Password& pw, uint64_t lostAt,
+bool TestZipPassword(Archive& arc, ZipIndex& idx, const std::wstring& dest, zipcrypt::Password& pw, const LostMarks& lost,
                      Analysis& a, std::wstring& err);
 
 // ---- RAR names ----------------------------------------------------------------
@@ -1157,7 +1193,7 @@ void RarNamesFrom(const std::wstring& path, RarNames& n) {
 }
 // The rest of the RAR side is further down.
 bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring& destIn, Analysis& a, std::wstring& err,
-                const std::wstring& password);
+                const std::wstring& password, bool keepOld);
 
 }  // namespace
 
@@ -1176,10 +1212,10 @@ std::wstring ArchiveName(const std::wstring& path) {
 }
 
 bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a, std::wstring& err,
-             const std::wstring& password) {
+             const std::wstring& password, bool keepOld) {
     a = Analysis();
     RarNames rar;
-    if (RarNamesOf(FullPath(zipIn), rar)) return AnalyzeRar(FullPath(zipIn), rar, destIn, a, err, password);
+    if (RarNamesOf(FullPath(zipIn), rar)) return AnalyzeRar(FullPath(zipIn), rar, destIn, a, err, password, keepOld);
     Archive arc;
     ZipIndex idx;
     if (!OpenArchive(FullPath(zipIn), false, arc, idx, a.resuming, err)) return false;
@@ -1206,12 +1242,13 @@ bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a,
     }
     MapPaths(idx, a.dest, KeepPaths(arc), {a.problems, a.problemCount}, a.singleRoot);
 
-    uint64_t lostAt = UINT64_MAX, forced = PunchOverride();
-    if (a.resuming) ReadLostMarker(a.zip, lostAt);
-    a.encrypted = AnyEncrypted(idx, a.zipBytes, lostAt);
+    uint64_t forced = PunchOverride();
+    LostMarks lost;
+    if (a.resuming) lost = ReadLostMarks(a.zip);
+    a.encrypted = AnyEncrypted(idx, a.zipBytes, lost);
     if (a.encrypted) {
         zipcrypt::Password pw(password);
-        if (!pw.Empty() && !TestZipPassword(arc, idx, a.dest, pw, lostAt, a, err)) return false;
+        if (!pw.Empty() && !TestZipPassword(arc, idx, a.dest, pw, lost, a, err)) return false;
     }
     arc.Close();
 
@@ -1225,7 +1262,7 @@ bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a,
     // checked first (see Run), and there has to be a small enough one for that.
     // (An AES file with no small one to test is still planned as freed as it goes: Run reads all of its data
     // once, without changing the zip, to check its authentication code before it frees anything.)
-    bool zipCryptoTestable = PickTest(idx, a.zipBytes, lostAt) != nullptr;
+    bool zipCryptoTestable = PickTest(idx, a.zipBytes, lost) != nullptr;
     auto onDisk = [&](uint64_t n) { return (n + vol.cluster - 1) / vol.cluster * vol.cluster; };
 
     Problems bad{a.problems, a.problemCount};
@@ -1247,15 +1284,23 @@ bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a,
             a.unpacked += e.size;
             uint64_t have = 0;
             bool exists = SizeOnDisk(e.path, have);
-            // With no CRC to check a file against, only one whose zip data is already gone is trusted.
-            if (exists && have == e.size && (e.crcKnown || gone)) {
+            bool isLost = lost.Has(e.offset);
+            // With no CRC to check a file against, only one whose zip data is already gone is trusted,
+            // and not one that was given up on, which was never checked.
+            if (exists && have == e.size && (e.crcKnown || (gone && !lost.GivenUp(e.offset)))) {
                 a.present++;
-            } else if (e.offset == lostAt) {
+                if (!gone && !isLost) a.sameSize++;
+            } else if (isLost) {
                 a.lost = e.name;
+                a.lostCount++;
             } else if (gone) {
                 bad.Add(e.name, L"already removed from the zip but missing from the folder");
             } else {
-                if (exists) f += int64_t(onDisk(have));   // the wrong-size copy is deleted first
+                if (exists) {
+                    a.replaced++;
+                    if (a.replaceNames.size() < 3) a.replaceNames.push_back(e.name);
+                }
+                if (exists && !keepOld) f += int64_t(onDisk(have));   // the wrong-size copy is deleted first
                 int64_t need = int64_t(onDisk(e.size));
                 if (a.sparse && !(e.crypt == 1 && !zipCryptoTestable) && (f - need < int64_t(kMargin) || e.size >= forced)) {
                     credit = int64_t(e.csize > kWindow ? e.csize - kWindow : 0);
@@ -1323,7 +1368,8 @@ struct Job {
     std::wstring zipPath, dest;
     uint64_t freeCheckedAt = 0;
     uint64_t punchUnit = 64 << 10;     // freed ranges of a sparse file are rounded to this
-    uint64_t markerAt = UINT64_MAX;    // entry the lost-file marker points at
+    LostMarks lost;                    // what the lost-file marker holds
+    bool keepOld = false;              // rename the folder's own files instead of replacing them
     std::vector<uint8_t> in = std::vector<uint8_t>(kChunk), out = std::vector<uint8_t>(kChunk);
     ZSTD_DCtx* zstd = nullptr;
     Progress prog;
@@ -1408,11 +1454,11 @@ struct Job {
     }
 
     // Checks the password against the encryption header of every encrypted entry still in the zip,
-    // which takes a few bytes per entry. This is the check made before anything is changed. The entry
-    // the lost-file marker points at is left out: its header may have been freed.
+    // which takes a few bytes per entry. This is the check made before anything is changed. The entries
+    // in the lost-file marker are left out: their headers may have been freed.
     Pw CheckHeaders(const ZipIndex& idx, std::wstring& err) {
         for (auto& e : idx.entries) {
-            if (!NeedsPassword(e, zipArc->size, markerAt)) continue;
+            if (!NeedsPassword(e, zipArc->size, lost)) continue;
             zipcrypt::Cipher cipher;
             uint64_t pos = e.data, left = e.csize;
             uint8_t mac[zipcrypt::kAesMac];
@@ -1489,11 +1535,6 @@ struct Job {
                 err = L"Couldn't prepare the zip to remove a file as it extracts: " + ErrText(GetLastError());
                 return false;
             }
-            if (!WriteLostMarker(zipPath, e.offset)) {
-                err = L"Couldn't save resume data next to the zip: " + ErrText(GetLastError());
-                return false;
-            }
-            markerAt = e.offset;
         }
 
         std::wstring tmp = e.path + kTemp;
@@ -1537,6 +1578,12 @@ struct Job {
         auto release = [&] {
             uint64_t to = pos / punchUnit * punchUnit;
             if (!punch || to < punchFrom + kWindow) return true;
+            // From here on the file can't be read from the zip again, so the marker goes down first. No sooner:
+            // a failure before anything is freed mustn't cost a file that is still whole in the zip.
+            if (lost.at != e.offset) {
+                lost.at = e.offset;
+                if (!SaveLostMarks(zipPath, lost, why)) { io = true; return false; }
+            }
             if (!FlushFileBuffers(file.h) || !arc.Punch(punchFrom, to)) {
                 io = true;
                 why = L"couldn't remove it from the zip: " + ErrText(GetLastError());
@@ -1633,7 +1680,11 @@ struct Job {
             if (punched) {
                 err = Lost(e, why + L",");
             } else {
-                if (punch) { DeleteFileW(LostMarkerPath(zipPath).c_str()); markerAt = UINT64_MAX; }
+                if (punch) {
+                    lost.at = UINT64_MAX;
+                    std::wstring ignored;   // the failed check is what there is to report
+                    SaveLostMarks(zipPath, lost, ignored);
+                }
                 why[0] = wchar_t(towupper(why[0]));
                 err = L"\"" + e.name + L"\": " + why + L". " + kNothingRemoved;
             }
@@ -1651,11 +1702,40 @@ struct Job {
         return Place(e, tmp, err);
     }
 
-    // Moves a finished temp file over the entry's path and makes that stick.
+    // Renames the file at the entry's path to "name (old).ext", "(old 2)" and so on, never over
+    // another file. Its contents and attributes stay as they are. `to` is the name it got.
+    bool KeepOld(const ZipEntry& e, std::wstring& to, std::wstring& err) {
+        size_t slash = e.path.find_last_of(L'\\');
+        std::wstring dir = e.path.substr(0, slash + 1), leaf = e.path.substr(slash + 1);
+        size_t dot = leaf.find_last_of(L'.');
+        if (dot == std::wstring::npos || dot == 0 || leaf.size() - dot > 200) dot = leaf.size();   // no room to keep a huge "extension" whole
+        for (int n = 1;; n++) {
+            std::wstring suffix = n == 1 ? L" (old)" : L" (old " + std::to_wstring(n) + L")";
+            std::wstring stem = leaf.substr(0, dot), ext = leaf.substr(dot);
+            size_t room = 255 - suffix.size() - ext.size();
+            if (stem.size() > room) {
+                if ((stem[room - 1] & 0xFC00) == 0xD800) room--;   // don't split a surrogate pair
+                stem.resize(room);
+            }
+            to = dir + stem + suffix + ext;
+            if (MoveFileExW(e.path.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+            DWORD code = GetLastError();
+            if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) {
+                err = L"Couldn't keep the old \"" + e.name + L"\": " + ErrText(code);
+                return false;
+            }
+        }
+    }
+
+    // Moves a finished temp file over the entry's path and makes that stick. With keepOld, a file
+    // already there is renamed out of the way first, only now that the new one is complete.
     bool Place(const ZipEntry& e, const std::wstring& tmp, std::wstring& err) {
-        SetFileAttributesW(e.path.c_str(), FILE_ATTRIBUTE_NORMAL);
-        if (!MoveFileExW(tmp.c_str(), e.path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::wstring kept;
+        if (!keepOld) SetFileAttributesW(e.path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        else if (Exists(e.path) && !KeepOld(e, kept, err)) return false;
+        if (!MoveFileExW(tmp.c_str(), e.path.c_str(), (keepOld ? 0 : MOVEFILE_REPLACE_EXISTING) | MOVEFILE_WRITE_THROUGH)) {
             err = L"Couldn't save \"" + e.name + L"\": " + ErrText(GetLastError());
+            if (!kept.empty()) MoveFileExW(kept.c_str(), e.path.c_str(), MOVEFILE_WRITE_THROUGH);
             return false;
         }
         FlushDir(ParentOf(e.path));
@@ -1677,17 +1757,17 @@ struct Job {
 // password, and passwordOk says no more than that. Run doesn't rely on it: before it frees any of an AES
 // entry's data it reads the whole entry once to check its authentication code. That is left out here, as
 // it can mean reading many gigabytes just to draw the plan.
-bool TestZipPassword(Archive& arc, ZipIndex& idx, const std::wstring& dest, zipcrypt::Password& pw, uint64_t lostAt,
+bool TestZipPassword(Archive& arc, ZipIndex& idx, const std::wstring& dest, zipcrypt::Password& pw, const LostMarks& lost,
                      Analysis& a, std::wstring& err) {
     Job j(&arc, arc.First(), dest);
     j.pw = &pw;
-    j.markerAt = lostAt;
+    j.lost = lost;
     j.keepGoing = [] { return true; };
     j.onProgress = [](const Progress&) {};
     Job::Pw r = j.CheckHeaders(idx, err);
     if (r == Job::Pw::Error) return false;
     if (r == Job::Pw::Ok) {
-        if (const ZipEntry* t = PickTest(idx, arc.size, lostAt)) {
+        if (const ZipEntry* t = PickTest(idx, arc.size, lost)) {
             if (!j.TestEntry(*t, err)) {
                 if (!j.checkFailed) return false;
                 r = Job::Pw::Wrong;
@@ -2133,7 +2213,7 @@ RarPw TestRarPassword(const RarNames& n, const RarState& st, const std::wstring&
 }
 
 bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring& destIn, Analysis& a, std::wstring& err,
-                const std::wstring& password) {
+                const std::wstring& password, bool keepOld) {
     (void)path;
     RarState st;
     {
@@ -2211,8 +2291,13 @@ bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring&
         bool exists = SizeOnDisk(e.path, have);
         if (exists && have == e.size && e.crcKnown) {   // with no CRC to check it by, a file is extracted again
             a.present++;
+            a.sameSize++;
         } else {
-            if (exists) f += int64_t(onDisk(have));
+            if (exists) {
+                a.replaced++;
+                if (a.replaceNames.size() < 3) a.replaceNames.push_back(e.name);
+            }
+            if (exists && !keepOld) f += int64_t(onDisk(have));
             int64_t need = int64_t(onDisk(e.size));
             f -= need;
             a.toWrite += e.size;
@@ -2235,7 +2320,8 @@ bool AnalyzeRar(const std::wstring& path, const RarNames& n, const std::wstring&
 }
 
 bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const std::wstring& destIn,
-            Extractor::ProgressFn onProgress, Extractor::LogFn onFile, std::wstring& err, const std::wstring& password) {
+            Extractor::ProgressFn onProgress, Extractor::LogFn onFile, std::wstring& err, const std::wstring& password,
+            bool keepOld) {
     (void)path;
     std::lock_guard<std::mutex> lock(g_unrar);
     RarState st;
@@ -2264,6 +2350,7 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
     bool sameVolume = SameVolume(n.Volume(st.from), dest);
 
     Job r(nullptr, n.Sidecar(), dest);
+    r.keepOld = keepOld;
     r.onProgress = std::move(onProgress);
     // Past the start of a solid RAR, stopping would lose what's left, so it carries on.
     auto alive = [&] { return ex.WaitIfPaused() || r.prog.unstoppable; };
@@ -2358,7 +2445,7 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
             } else {
                 uint64_t need = e.size + kMargin, have = 0, freed = 0;
                 bool there = SizeOnDisk(e.path, have);
-                uint64_t free = FreeOn(dest) + (there ? have : 0);
+                uint64_t free = FreeOn(dest) + (there && !keepOld ? have : 0);
                 // A solid RAR gives up its volumes only when the space is needed, and only
                 // if giving them up is enough, and (with encrypted files) once the password has been
                 // proved on a whole file; otherwise it stops while it still can resume.
@@ -2370,7 +2457,7 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
                     }
                     if (!dropBefore(vol)) return false;
                 }
-                if (there && !RemoveFile(e.path)) {
+                if (there && !keepOld && !RemoveFile(e.path)) {
                     err = L"Couldn't replace \"" + e.name + L"\": " + ErrText(GetLastError());
                     return false;
                 }
@@ -2450,11 +2537,11 @@ bool RunRar(Extractor& ex, const RarNames& n, const std::wstring& path, const st
 }  // namespace
 
 bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, ProgressFn onProgress, LogFn onFile,
-                    std::wstring& err, const std::wstring& password) {
+                    std::wstring& err, const std::wstring& password, bool keepOld) {
     err.clear();
     RarNames rar;
     if (RarNamesOf(FullPath(zipIn), rar))
-        return RunRar(*this, rar, FullPath(zipIn), destIn, std::move(onProgress), std::move(onFile), err, password);
+        return RunRar(*this, rar, FullPath(zipIn), destIn, std::move(onProgress), std::move(onFile), err, password, keepOld);
     std::wstring dest = FullPath(destIn);
     zipcrypt::Password pw(password);
     Archive arc;
@@ -2472,13 +2559,13 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
     }
     Job r(&arc, zip, dest);
     r.pw = &pw;
+    r.keepOld = keepOld;
     r.keepGoing = [this] { return WaitIfPaused(); };
-    // The entry a stopped run lost is skipped, so it needs no password: its encryption header may be gone too.
+    // The entries earlier runs lost are skipped, so they need no password: their encryption headers may be gone too.
     // (A run that isn't resuming starts with no such marker.)
-    if (resuming) ReadLostMarker(zip, r.markerAt);
-    const uint64_t lostAt = r.markerAt;
+    if (resuming) r.lost = ReadLostMarks(zip);
     // The password is checked against every encrypted entry before anything is created or removed.
-    if (AnyEncrypted(idx, arc.size, lostAt)) {
+    if (AnyEncrypted(idx, arc.size, r.lost)) {
         if (pw.Empty()) { err = L"This zip is password protected."; return false; }
         Job::Pw ok = r.CheckHeaders(idx, err);
         if (ok == Job::Pw::Wrong) err = L"The password is wrong.";
@@ -2516,8 +2603,9 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
             if (!MakeDirs(ParentOf(e.path))) { err = L"Couldn't create folder for \"" + e.name + L"\": " + ErrText(GetLastError()); return false; }
             std::wstring tmp = e.path + kTemp;
             bool gone = e.offset >= arc.size;
-            bool lost = e.offset == r.markerAt;
-            auto st = r.Matches(e.path, e, gone);
+            bool lost = r.lost.Has(e.offset);
+            // `at` still naming a file whose data is cut only means the marker wasn't cleared in time: the file is done.
+            auto st = r.Matches(e.path, e, gone && !r.lost.GivenUp(e.offset));
             if (st != Job::Check::Ok && st != Job::Check::Stopped && e.crcKnown) {
                 // A finished temp file whose rename didn't survive a crash is still good.
                 if (r.Matches(tmp, e) == Job::Check::Ok) {
@@ -2530,13 +2618,19 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
             if (st == Job::Check::Ok) {
                 onFile(e.name, e.size, FileResult::Verified);
             } else if (lost) {
+                // Recorded as given up on before its place in the zip is cut, so later runs still know.
+                if (r.lost.at == e.offset) {
+                    if (!r.lost.GivenUp(e.offset)) r.lost.gone.push_back(e.offset);
+                    r.lost.at = UINT64_MAX;
+                    if (!SaveLostMarks(zip, r.lost, err)) return false;
+                }
                 r.Tick(e.size);
                 onFile(e.name, e.size, FileResult::Lost);
             } else if (gone) {
                 err = L"\"" + e.name + L"\" is no longer in the zip, and the copy in the folder is missing or damaged.";
                 return false;
             } else {
-                if (st == Job::Check::Bad && !RemoveFile(e.path)) {
+                if (st == Job::Check::Bad && !keepOld && !RemoveFile(e.path)) {
                     err = L"Couldn't replace \"" + e.name + L"\": " + ErrText(GetLastError());
                     return false;
                 }
@@ -2549,7 +2643,7 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
                     // 1-byte check is too weak to free anything on, so it isn't punched. An AES entry's
                     // 2-byte verifier is too weak too, but its authentication code can be checked without
                     // changing anything: one read-only pass over its data, however big, before any is freed.
-                    if (const ZipEntry* t = PickTest(idx, arc.size, lostAt)) {
+                    if (const ZipEntry* t = PickTest(idx, arc.size, r.lost)) {
                         if (!r.TestEntry(*t, err)) {
                             if (r.checkFailed) err = L"The password is wrong.";
                             return false;
@@ -2572,9 +2666,10 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
             }
         }
         if (!r.Truncate(e.offset, err)) return false;
-        if (r.markerAt == e.offset) {
-            DeleteFileW(LostMarkerPath(zip).c_str());
-            r.markerAt = UINT64_MAX;
+        if (r.lost.at == e.offset) {
+            r.lost.at = UINT64_MAX;
+            std::wstring ignored;   // the file is done; a marker left naming it does no harm
+            SaveLostMarks(zip, r.lost, ignored);
         }
         r.prog.done++;
         r.prog.freeBytes = FreeOn(dest);
@@ -2582,6 +2677,6 @@ bool Extractor::Run(const std::wstring& zipIn, const std::wstring& destIn, Progr
     }
     if (!arc.Remove(err)) return false;
     DeleteFileW(SidecarPath(zip).c_str());
-    DeleteFileW(LostMarkerPath(zip).c_str());
+    SaveLostMarks(zip, LostMarks(), err);   // removes the marker
     return true;
 }

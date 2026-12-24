@@ -1,6 +1,6 @@
 // Command-line driver for the engine, used by tests/run_tests.py.
-//   zztest plan ZIP [DEST]
-//   zztest run ZIP DEST [--stop-after N] [--stop-while-punching]
+//   zztest plan ZIP [DEST] [--keep-old]
+//   zztest run ZIP DEST [--stop-after N] [--stop-while-punching] [--keep-old]
 // A password for an encrypted archive comes from the ZEROZIP_TEST_PASSWORD environment variable.
 #include <cstdio>
 #include <cstdlib>
@@ -24,10 +24,13 @@ static std::wstring Password() {
 int wmain(int argc, wchar_t** argv) {
     if (argc < 3) return 2;
     std::wstring mode = argv[1], zip = argv[2], dest = argc > 3 ? argv[3] : L"";
+    if (dest == L"--keep-old") dest.clear();
+    bool keepOld = false;
+    for (int i = 3; i < argc; i++) keepOld = keepOld || std::wstring(argv[i]) == L"--keep-old";
     std::wstring err, password = Password();
     if (mode == L"plan") {
         Analysis a;
-        if (!Analyze(zip, dest, a, err, password)) {
+        if (!Analyze(zip, dest, a, err, password, keepOld)) {
             printf("error: %s\nencrypted=%d passwordOk=%d badPassword=%d name=%s namesHidden=%d\n", U8(err).c_str(),
                    a.encrypted, a.passwordOk, a.badPassword, U8(a.name).c_str(), a.namesHidden);
             return 1;
@@ -39,6 +42,7 @@ int wmain(int argc, wchar_t** argv) {
         printf("problems=%zu punchFiles=%zu sparse=%d lost=%s\n", a.problemCount, a.punchFiles, a.sparse,
                U8(a.lost).c_str());
         printf("encrypted=%d passwordOk=%d badPassword=%d\n", a.encrypted, a.passwordOk, a.badPassword);
+        printf("replaced=%zu same=%zu lostCount=%zu\n", a.replaced, a.sameSize, a.lostCount);
         for (auto& p : a.problems) printf("  %s: %s\n", U8(p.name).c_str(), U8(p.reason).c_str());
         return 0;
     }
@@ -64,7 +68,7 @@ int wmain(int argc, wchar_t** argv) {
             printf("%s %s\n", tag, U8(name).c_str());
             if (++files == stopAfter) ex.Stop();
         },
-        err, password);
+        err, password, keepOld);
     if (ok) { printf("done\n"); return 0; }
     if (err.empty()) { printf("stopped\n"); return 3; }
     printf("error: %s\n", U8(err).c_str());

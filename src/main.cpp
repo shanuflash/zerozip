@@ -52,13 +52,19 @@ constexpr wchar_t kGlyphFolder[] = L"\xE8B7", kGlyphDrive[] = L"\xEDA2",
 
 enum class Screen { Home, Reading, Ready, Running, End };
 enum class EndKind { Done, Stopped, Problem, CantOpen };
-enum Id { kNone, kBrowse, kChange, kCancel, kExtract, kPause, kStop, kOpen, kAnother, kResume, kRetry, kMenu, kPassword, kReveal, kUpdates, kUpdate };
+enum Id { kNone, kBrowse, kChange, kCancel, kExtract, kPause, kStop, kOpen, kAnother, kResume, kRetry, kMenu, kPassword, kReveal, kUpdates, kUpdate, kKeepOld };
 enum class Kind { Primary, Ghost, Icon };
 enum class Tone { Good, Warn, Bad };
 
 struct Hit { int id; D2D1_RECT_F r; bool enabled; };
 struct AnalysisResult { unsigned seq; bool ok; Analysis a; std::wstring err; };
-struct RunResult { bool ok, stopped; std::wstring err; };
+struct RunResult {
+    bool ok, stopped;
+    std::wstring err;
+    size_t lost = 0;             // files the run skipped as lost, their total size and the first one's name
+    uint64_t lostBytes = 0;
+    std::wstring lostName;
+};
 
 HWND g_hwnd;
 Gfx g_gfx;
@@ -71,6 +77,10 @@ Analysis g_a;
 bool g_extractAfterUnlock = false;          // Extract was pressed on a password: carry on to extracting if it works
 bool g_namesHidden = false;                 // a RAR whose file names are encrypted: nothing is known until it's unlocked
 std::wstring g_password;                    // for the archive on screen only; wiped when it's left, never saved
+bool g_keepOld = false;                     // rename the folder's own files instead of replacing them; for the archive on screen
+size_t g_lostCount = 0;                     // what the last run reported as lost, for the end screen
+uint64_t g_lostBytes = 0;
+std::wstring g_lostName;
 bool g_showPw = false, g_caretOn = false, g_caretTimer = false, g_active = true;
 std::atomic<int> g_reading{0};
 unsigned g_readSeq = 0;                     // only the latest read's result is used
@@ -99,12 +109,12 @@ std::wstring g_titleLabel;                          // what the title bar shows 
 std::vector<Hit> g_hits;
 int g_hover = kNone, g_press = kNone, g_focus = kNone;
 bool g_keyboard = false;           // show the focus ring only after Tab
-int g_fitAsked = 0;
+int g_fitAsked = 0;                // last height asked for, so a clamped window isn't asked again
 struct Drive { std::wstring name; uint64_t free, total; };
 bool g_menu = false;               // "Extract with ZeroZip" is on the right-click menu
 bool g_menuBusy = false;           // waiting on Windows to add or remove it
 std::wstring g_menuNote;           // why it couldn't be turned on
-std::vector<Drive> g_drives;       // fixed drives, shown on the home screen                // last height asked for, so a clamped window isn't asked again
+std::vector<Drive> g_drives;       // fixed drives, shown on the home screen
 
 // ---- text ------------------------------------------------------------------------
 
@@ -466,7 +476,7 @@ float DrawReady(float W) {
             msg += (i ? L"\n" : L"") + Leaf(a.problems[i].name) + L": " + a.problems[i].reason;
         y += Notice(x, y, w, Tone::Bad, a.rar ? L"Can't extract this RAR" : L"Can't extract this zip", msg) + 10;
     } else {
-        // The space row: whether it fits and what it needs, and 
+        // The space row: whether it fits and what it needs.
         bool fits = a.minFree >= int64_t(a.margin);
         D2D1_COLOR_F tone = fits ? t.accent : t.warn;
         uint64_t need = a.freeBytes > uint64_t(std::max<int64_t>(a.minFree, 0)) ? a.freeBytes - uint64_t(std::max<int64_t>(a.minFree, 0)) : 0;
@@ -477,8 +487,10 @@ float DrawReady(float W) {
                    Font::Caption, R(x, y + 2, w, 16), fits ? t.text2 : t.warn, Align::Right);
         y += 20 + 12;
     }
-    if (!a.lost.empty())
-        y += Notice(x, y, w, Tone::Warn, Leaf(a.lost) + L" was lost last time and will be skipped", L"") + 10;
+    if (a.lostCount)
+        y += Notice(x, y, w, Tone::Warn, a.lostCount == 1 ? Leaf(a.lost) + L" was lost last time and will be skipped"
+                                                          : Num(a.lostCount) + L" files were lost earlier and will be skipped",
+                    L"") + 10;
     else if (a.resuming)
         y += Notice(x, y, w, Tone::Good, L"Resuming where it stopped", L"") + 10;
     if (!a.sameVolume)
@@ -493,6 +505,28 @@ float DrawReady(float W) {
         if (a.punchFiles > a.punchNames.size()) names += L"…";
         y += Notice(x, y, w, Tone::Warn, Plural(a.punchFiles, L"file is", L"files are") + L" bigger than the free space",
                     names + L". Each is removed from the zip as it extracts, so a power cut during one loses that file.") + 10;
+    }
+    if (!a.problemCount && (a.replaced || a.sameSize)) {   // what happens to the folder's own files, and the choice
+        if (g_keepOld) {
+            y += Notice(x, y, w, Tone::Good, L"Old files are kept",
+                        L"Any that differ from the archive's are renamed, like \"config (old).ini\".") + 10;
+        } else if (a.replaced) {
+            std::wstring text;
+            for (auto& n : a.replaceNames) text += (text.empty() ? L"" : L", ") + Leaf(n);
+            text += a.replaced > a.replaceNames.size() ? L"…" : L".";
+            if (a.sameSize)
+                text += L" " + Num(a.sameSize) + L" more with the same name and size " +
+                        (a.sameSize == 1 ? L"is checked, and replaced if it differs." : L"are checked, and replaced if they differ.");
+            y += Notice(x, y, w, Tone::Warn, Plural(a.replaced, L"file", L"files") + L" in the folder will be replaced", text) + 10;
+        } else {
+            y += Notice(x, y, w, Tone::Good, Plural(a.sameSize, L"file is", L"files are") + L" already in the folder",
+                        a.sameSize == 1 ? L"It's checked, and replaced if it differs." : L"They're checked, and any that differ are replaced.") + 10;
+        }
+        D2D1_RECT_F keep = Card(R(x, y, w, 44));   // the whole row toggles it
+        g_hits.push_back({kKeepOld, keep, true});
+        g_gfx.Text(L"Keep the old files", Font::Body, R(x + 18, y + 12, w - 100, 20), t.text1);
+        Switch(kKeepOld, x + w - 18 - 40, y + 11, g_keepOld);
+        y += 44 + 10;
     }
     y += 8;
 
@@ -616,15 +650,23 @@ float DrawRunning(float W) {
     return y + 48 + 20;
 }
 
-// "Extracted 50 files (2.4 GB) and deleted the zip." with the folder in the mono font on a line of its own.
+// "Extracted 50 files (2.4 GB) and deleted the zip." with the folder in the mono font on a line of its own,
+// and under it any files that were lost, which aren't in the count.
 float DoneText(float x, float y, float w) {
     const Theme& t = g_gfx.theme;
     const Analysis& a = g_a;
-    std::wstring head = L"Extracted " + Plural(a.files, L"file", L"files") + L" (" + Fmt(double(a.unpacked)) + L") and deleted " +
+    std::wstring head = L"Extracted " + Plural(a.files - std::min(a.files, g_lostCount), L"file", L"files") + L" (" +
+                        Fmt(double(a.unpacked - std::min(a.unpacked, g_lostBytes))) + L") and deleted " +
                         (a.parts > 1 ? L"its parts." : a.rar ? L"the RAR." : L"the zip.");
     g_gfx.Text(head, Font::Body, R(x, y, w, 20), t.text2);
     g_gfx.Text(FitPath(a.dest, Font::Mono, w), Font::Mono, R(x, y + 23, w, 18), t.text1);
-    return 42;
+    if (!g_lostCount) return 42;
+    std::wstring name = L"\"" + Leaf(g_lostName) + L"\"";
+    std::wstring lost = g_lostCount == 1
+        ? name + L" was damaged or cut off partway, so it couldn't be extracted. Get it from a fresh copy of the zip."
+        : name + L" and " + Num(g_lostCount - 1) +
+              L" more were damaged or cut off partway, so they couldn't be extracted. Get them from a fresh copy of the zip.";
+    return 50 + g_gfx.Text(lost, Font::Body, R(x, y + 50, w, 200), t.text2, Align::Left, true);
 }
 
 float DrawEnd(float W) {
@@ -637,6 +679,10 @@ float DrawEnd(float W) {
     switch (g_end) {
         case EndKind::Done:
             title = L"Done";
+            if (g_lostCount) {
+                fg = t.warn; tint = t.warnTint; glyph = kGlyphWarning;
+                title = L"Done, but " + Plural(g_lostCount, L"file was", L"files were") + L" lost";
+            }
             buttons = {{kAnother, L"Extract another"}, {kOpen, L"Open folder"}};
             break;
         case EndKind::Stopped:
@@ -909,6 +955,7 @@ void Go(Screen s) {
         g_extractAfterUnlock = false;
         WipePassword();
         g_showPw = false;
+        g_keepOld = false;
         KillTimer(g_hwnd, kAnim);
         if (!g_running) SetTaskbar(TBPF_NOPROGRESS);
     }
@@ -944,6 +991,7 @@ void Read(std::wstring zip, std::wstring dest, bool same = false) {
         g_extractAfterUnlock = false;
         WipePassword();
         g_showPw = false;
+        g_keepOld = false;
     }
     g_zip = zip;
     g_zipName = ArchiveName(zip);
@@ -956,10 +1004,10 @@ void Read(std::wstring zip, std::wstring dest, bool same = false) {
     g_reading++;
     // The thread's copy of the password lives on the heap from the start, so no copy is left on this
     // thread's stack (a short one would sit inline in a std::wstring), and it is wiped when done.
-    std::thread([zip, dest, seq, pw = std::make_shared<std::wstring>(g_password)]() {
+    std::thread([zip, dest, seq, keepOld = g_keepOld, pw = std::make_shared<std::wstring>(g_password)]() {
         auto* r = new AnalysisResult{seq, false, {}, {}};
         try {
-            r->ok = Analyze(zip, dest, r->a, r->err, *pw);
+            r->ok = Analyze(zip, dest, r->a, r->err, *pw, keepOld);
         } catch (const std::bad_alloc&) {
             r->err = L"ZeroZip ran out of memory reading its file list. Close other apps, then try again.";
         } catch (const std::exception&) {
@@ -1091,6 +1139,9 @@ void StartRun() {
     g_clock = g_rate = g_shownRate = g_top = 0;
     g_clockAt = 0;
     g_titleLabel.clear();
+    g_lostCount = 0;
+    g_lostBytes = 0;
+    g_lostName.clear();
     {
         std::lock_guard<std::mutex> l(g_mu);
         g_shared = Progress();
@@ -1101,7 +1152,7 @@ void StartRun() {
     SetTimer(g_hwnd, kTick, 33, nullptr);   // 30 fps while extracting
     Go(Screen::Running);
     std::wstring zip = g_a.zip, dest = g_a.dest;
-    g_worker = std::thread([zip, dest, pw = std::make_shared<std::wstring>(g_password)]() {   // heap copy, wiped below: see Read
+    g_worker = std::thread([zip, dest, keepOld = g_keepOld, pw = std::make_shared<std::wstring>(g_password)]() {   // heap copy, wiped below: see Read
         auto* r = new RunResult{false, false, {}};
         try {
             r->ok = g_ex.Run(
@@ -1110,8 +1161,12 @@ void StartRun() {
                     std::lock_guard<std::mutex> l(g_mu);
                     g_shared = p;
                 },
-                [](const std::wstring&, uint64_t, FileResult) {},
-                r->err, *pw);
+                [r](const std::wstring& name, uint64_t size, FileResult result) {
+                    if (result != FileResult::Lost) return;
+                    if (!r->lost++) r->lostName = name;
+                    r->lostBytes += size;
+                },
+                r->err, *pw, keepOld);
         } catch (const std::bad_alloc&) {
             r->err = L"ZeroZip ran out of memory. Everything extracted so far is kept. Close other apps, then try again.";
         } catch (const std::exception&) {
@@ -1133,15 +1188,23 @@ void OnDone(RunResult* r) {
     upd::SetExtracting(false);
     g_paused = false;
     SetTaskbar(r->ok || r->stopped ? TBPF_NOPROGRESS : TBPF_ERROR, 1, 1);
+    g_lostCount = r->lost;
+    g_lostBytes = r->lostBytes;
+    g_lostName = r->lostName;
     if (r->ok) {
         WipePassword();
         ShowEnd(EndKind::Done, L"");
     } else if (r->stopped) {
         std::wstring left = g_a.parts > 1 ? L"its parts" : g_a.rar ? L"the RAR" : L"the zip";
-        size_t total = g_a.files, out = std::min(g_prog.done, total);   // the engine's count has the folders in it too
+        size_t total = g_a.files, past = std::min(g_prog.done, total);   // the engine's count has the folders in it too
+        size_t out = past - std::min(past, r->lost);                      // and the lost files, which weren't extracted
+        std::wstring lost;
+        if (r->lost)
+            lost = L" \"" + Leaf(r->lostName) + L"\"" +
+                   (r->lost == 1 ? L" was lost and isn't in it." : L" and " + Num(r->lost - 1) + L" more were lost and aren't in it.");
         ShowEnd(EndKind::Stopped, L"Extracted " + Num(out) + L" of " + Plural(total, L"file", L"files") + L". The rest " +
-                                      (total - out == 1 ? L"is" : L"are") + L" still in " + left +
-                                      L": resume now, or open it again later.");
+                                      (total - past == 1 ? L"is" : L"are") + L" still in " + left +
+                                      L": resume now, or open it again later." + lost);
     } else {
         FlashWindow(g_hwnd, TRUE);
         std::wstring name;
@@ -1249,6 +1312,10 @@ void Click(int id) {
             break;
         case kOpen: ShellExecuteW(g_hwnd, L"open", g_a.dest.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
         case kResume: Read(g_a.zip, g_a.dest, true); break;
+        case kKeepOld:
+            g_keepOld = !g_keepOld;
+            Read(g_a.zip, g_a.dest, true);   // the plan's space figures depend on it
+            break;
         case kRetry: Read(g_zip, g_zipDest, true); break;
         case kPassword:
             g_focus = kPassword;
