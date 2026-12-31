@@ -1,6 +1,7 @@
 // Command-line driver for the engine, used by tests/run_tests.py.
 //   zztest plan ZIP [DEST] [--keep-old]
 //   zztest run ZIP DEST [--stop-after N] [--stop-while-punching] [--keep-old]
+//   zztest resumable PATH
 // A password for an encrypted archive comes from the ZEROZIP_TEST_PASSWORD environment variable.
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,10 @@ int wmain(int argc, wchar_t** argv) {
     bool keepOld = false;
     for (int i = 3; i < argc; i++) keepOld = keepOld || std::wstring(argv[i]) == L"--keep-old";
     std::wstring err, password = Password();
+    if (mode == L"resumable") {
+        printf("%d\n", HasResumeData(zip));
+        return 0;
+    }
     if (mode == L"plan") {
         Analysis a;
         if (!Analyze(zip, dest, a, err, password, keepOld)) {

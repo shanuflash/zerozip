@@ -1211,6 +1211,20 @@ std::wstring ArchiveName(const std::wstring& path) {
     return kind == SetKind::Spanned ? leaf + L".zip" : leaf;
 }
 
+bool HasResumeData(const std::wstring& archive) {
+    std::wstring path = FullPath(archive);
+    RarNames rar;
+    RarNamesFrom(path, rar);
+    if (rar.style != RarNames::Style::One) {   // its first volumes may be used up already, but not all of them
+        if (!Exists(rar.Sidecar())) return false;
+        if (Exists(path)) return true;
+        for (size_t i = 0; i < 1000; i++)
+            if (Exists(rar.Volume(i))) return true;
+        return false;
+    }
+    return Exists(SidecarPath(path)) && Exists(path);
+}
+
 bool Analyze(const std::wstring& zipIn, const std::wstring& destIn, Analysis& a, std::wstring& err,
              const std::wstring& password, bool keepOld) {
     a = Analysis();

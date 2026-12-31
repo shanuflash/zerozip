@@ -667,6 +667,59 @@ def existing_rar_tests(work, ok):
     shutil.rmtree(work, ignore_errors=True)
 
 
+def resumable(path):
+    code, out = run("resumable", path)
+    assert code == 0, out
+    return out.strip() == "1"
+
+
+def resume_data_tests(work, ok):
+    """Which archives the first screen can offer to resume."""
+    work = os.path.join(work, "resume-data")
+    os.makedirs(work)
+    files = [("Game/%d.bin" % i, noise(100000, 80 + i), 0, 0) for i in range(4)]
+    for split in (False, True):
+        z = os.path.join(work, "split.zip" if split else "one.zip")
+        write_zip(z, files)
+        first = split_file(z, 120000)[0] if split else z
+        d = first + "-out"
+        assert not resumable(first)
+        code, out = run("run", first, d, "--stop-after", "1")
+        assert code == 3 and resumable(first), out
+        code, out = run("run", first, d)
+        assert code == 0 and not resumable(first), out
+    z = os.path.join(work, "gone.zip")
+    write_zip(z, files)
+    code, out = run("run", z, z + "-out", "--stop-after", "1")
+    assert code == 3, out
+    os.remove(z)
+    assert os.path.exists(z + ".zerozip") and not resumable(z)
+    ok("resume data: only after a stopped run, and only while the zip is there")
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def resume_data_rar_tests(work, ok):
+    work = os.path.join(work, "resume-data-rar")
+    src = os.path.join(work, "src", "Game")
+    for i in range(6):
+        put(os.path.join(src, "%d.bin" % i), noise(600000, 90 + i))
+    out_dir = os.path.join(work, "vols")
+    os.makedirs(out_dir)
+    subprocess.run([RAR, "a", "-ep1", "-r", "-y", "-idq", "-v1m", os.path.join(out_dir, "Game.rar"), src],
+                   check=True, capture_output=True)
+    vols = sorted(os.path.join(out_dir, f) for f in os.listdir(out_dir))
+    assert len(vols) > 2 and not resumable(vols[0]), vols
+    code, out = run("run", vols[0], os.path.join(work, "out"), "--stop-after", "4")
+    assert code == 3 and not os.path.exists(vols[0]), out
+    assert resumable(vols[0])
+    for v in vols:
+        if os.path.exists(v):
+            os.remove(v)
+    assert not resumable(vols[0])   # only the resume file is left
+    ok("resume data: a stopped RAR whose first volume is gone can still be resumed, but not with every volume gone")
+    shutil.rmtree(work, ignore_errors=True)
+
+
 def main():
     os.environ.pop("ZEROZIP_TEST_PASSWORD", None)   # only the tests that mean to give a password do
     work = tempfile.mkdtemp(prefix="zztest-")
@@ -1380,6 +1433,7 @@ def main():
 
     lost_tests(work, ok)
     existing_tests(work, ok)
+    resume_data_tests(work, ok)
 
     # RAR, made by WinRAR's own Rar.exe when it's installed
     if not os.path.exists(RAR):
@@ -1566,6 +1620,7 @@ def main():
         ok("RAR with BLAKE2 checksums")
 
         existing_rar_tests(work, ok)
+        resume_data_rar_tests(work, ok)
 
     shutil.rmtree(work, ignore_errors=True)
     print("\n%d groups passed" % passed)

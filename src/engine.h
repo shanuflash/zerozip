@@ -104,6 +104,8 @@ inline constexpr wchar_t kEmptyZipKept[] = L"Every file was extracted, but the e
 std::wstring SidecarPath(const std::wstring& zip);
 std::wstring LostMarkerPath(const std::wstring& zip);
 std::wstring ArchiveName(const std::wstring& path);
+// Whether a stopped run of this archive can be picked up again, going by which files exist.
+bool HasResumeData(const std::wstring& archive);
 
 // An empty dest picks one: where a stopped run was going, else next to the zip
 // if it has a single top folder, else a folder named after the zip.

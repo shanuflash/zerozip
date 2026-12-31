@@ -37,6 +37,7 @@ constexpr UINT WM_APP_ANALYSIS = WM_APP + 1;   // lParam: AnalysisResult*
 constexpr UINT WM_APP_DONE = WM_APP + 2;       // lParam: RunResult*
 constexpr UINT WM_APP_FIT = WM_APP + 3;        // wParam: client height wanted, in pixels
 constexpr UINT WM_APP_MENU = WM_APP + 4;       // wParam: how switching the right-click menu went
+constexpr UINT WM_APP_TRAY = WM_APP + 5;       // the notification's icon
 constexpr UINT_PTR kTick = 1;                  // frames while extracting
 constexpr UINT_PTR kAnim = 2;                  // busy bar while a zip is read
 constexpr UINT_PTR kCaret = 3;                 // the password field's caret blinking
@@ -52,7 +53,7 @@ constexpr wchar_t kGlyphFolder[] = L"\xE8B7", kGlyphDrive[] = L"\xEDA2",
 
 enum class Screen { Home, Reading, Ready, Running, End };
 enum class EndKind { Done, Stopped, Problem, CantOpen };
-enum Id { kNone, kBrowse, kChange, kCancel, kExtract, kPause, kStop, kOpen, kAnother, kResume, kRetry, kMenu, kPassword, kReveal, kUpdates, kUpdate, kKeepOld };
+enum Id { kNone, kBrowse, kChange, kCancel, kExtract, kPause, kStop, kOpen, kAnother, kResume, kRetry, kMenu, kPassword, kReveal, kUpdates, kUpdate, kKeepOld, kUnfinished0, kUnfinished1, kUnfinished2 };
 enum class Kind { Primary, Ghost, Icon };
 enum class Tone { Good, Warn, Bad };
 
@@ -81,6 +82,10 @@ bool g_keepOld = false;                     // rename the folder's own files ins
 size_t g_lostCount = 0;                     // what the last run reported as lost, for the end screen
 uint64_t g_lostBytes = 0;
 std::wstring g_lostName;
+bool g_resumeNow = false;                   // Resume was pressed: extract once it's read, if nothing new needs a say
+Analysis g_accepted;                        // ... and what had been agreed to when the run started
+std::wstring g_otherDrive;                  // when it doesn't fit: the line naming a drive it would fit on
+bool g_tray = false;                        // the notification's icon is in the tray
 bool g_showPw = false, g_caretOn = false, g_caretTimer = false, g_active = true;
 std::atomic<int> g_reading{0};
 unsigned g_readSeq = 0;                     // only the latest read's result is used
@@ -115,6 +120,8 @@ bool g_menu = false;               // "Extract with ZeroZip" is on the right-cli
 bool g_menuBusy = false;           // waiting on Windows to add or remove it
 std::wstring g_menuNote;           // why it couldn't be turned on
 std::vector<Drive> g_drives;       // fixed drives, shown on the home screen
+struct Job { std::wstring path, name; };
+std::vector<Job> g_unfinished;     // stopped runs, shown on the home screen
 
 // ---- text ------------------------------------------------------------------------
 
@@ -174,6 +181,15 @@ std::wstring DriveName(const std::wstring& vol) {
 }
 
 std::wstring VolumeName() { return DriveName(g_a.volume); }
+
+// The folder a file is in.
+std::wstring FolderOf(const std::wstring& path) {
+    size_t k = path.find_last_of(L'\\');
+    if (k == std::wstring::npos) return path;
+    std::wstring f = path.substr(0, k);
+    if (f.size() == 2 && f[1] == L':') f += L'\\';
+    return f;
+}
 
 // ---- drawing pieces ----------------------------------------------------------------
 
@@ -371,6 +387,27 @@ float DrawHome(float W) {
     Button(kBrowse, cx - ButtonWidth(choose, Kind::Primary) / 2, y + 72, choose, Kind::Primary);
     y = kPad + zoneH + 16;
 
+    if (!g_unfinished.empty()) {   // stopped runs, to carry on with
+        constexpr float jobH = 56;
+        size_t n = g_unfinished.size();
+        float jobsH = float(n) * jobH + float(n - 1);
+        Card(R(kPad, y, w, jobsH));
+        std::wstring resume = L"Resume";
+        float bx = kPad + w - 18 - ButtonWidth(resume, Kind::Ghost), textW = bx - 12 - (kPad + 18);
+        for (size_t i = 0; i < n; i++) {
+            if (i) {
+                g_gfx.Line({kPad + 1, y}, {kPad + w - 1, y}, t.cardLine);
+                y += 1;
+            }
+            g_gfx.Text(g_unfinished[i].name, Font::BodyStrong, R(kPad + 18, y + 9, textW, 20), t.text1);
+            g_gfx.Text(FitPath(FolderOf(g_unfinished[i].path), Font::Caption, textW), Font::Caption, R(kPad + 18, y + 31, textW, 16),
+                       t.text2);
+            Button(kUnfinished0 + int(i), bx, y + (jobH - kButtonH) / 2, resume, Kind::Ghost);
+            y += jobH;
+        }
+        y += 12;
+    }
+
     // Right-click menu and Updates share one card; each row toggles its own switch.
     constexpr float rowH = 64;
     Card(R(kPad, y, w, 2 * rowH + 1));
@@ -485,7 +522,12 @@ float DrawReady(float W) {
         g_gfx.Text(fits ? L"uses " + Fmt(double(need)) + L" of " + Fmt(double(a.freeBytes)) + L" free"
                         : L"Free up " + Fmt(double(int64_t(a.margin) - a.minFree)) + L" more on " + vol,
                    Font::Caption, R(x, y + 2, w, 16), fits ? t.text2 : t.warn, Align::Right);
-        y += 20 + 12;
+        y += 20;
+        if (!fits && !g_otherDrive.empty()) {
+            g_gfx.Text(g_otherDrive, Font::Caption, R(x + 20, y + 4, w - 20, 16), t.text2);
+            y += 4 + 16;
+        }
+        y += 12;
     }
     if (a.lostCount)
         y += Notice(x, y, w, Tone::Warn, a.lostCount == 1 ? Leaf(a.lost) + L" was lost last time and will be skipped"
@@ -513,7 +555,8 @@ float DrawReady(float W) {
         } else if (a.replaced) {
             std::wstring text;
             for (auto& n : a.replaceNames) text += (text.empty() ? L"" : L", ") + Leaf(n);
-            text += a.replaced > a.replaceNames.size() ? L"…" : L".";
+            if (a.replaced > a.replaceNames.size()) text += L"…";
+            else if (a.sameSize) text += L".";
             if (a.sameSize)
                 text += L" " + Num(a.sameSize) + L" more with the same name and size " +
                         (a.sameSize == 1 ? L"is checked, and replaced if it differs." : L"are checked, and replaced if they differ.");
@@ -650,13 +693,22 @@ float DrawRunning(float W) {
     return y + 48 + 20;
 }
 
+// The words the end screen shares with the notification. Lost files aren't in the count.
+std::wstring Extracted() {
+    return L"Extracted " + Plural(g_a.files - std::min(g_a.files, g_lostCount), L"file", L"files") + L" (" +
+           Fmt(double(g_a.unpacked - std::min(g_a.unpacked, g_lostBytes))) + L")";
+}
+
+std::wstring LostTitle() { return L"Done, but " + Plural(g_lostCount, L"file was", L"files were") + L" lost"; }
+
+std::wstring ProblemTitle() { return g_endTitle.empty() ? L"Couldn't finish extracting" : g_endTitle; }
+
 // "Extracted 50 files (2.4 GB) and deleted the zip." with the folder in the mono font on a line of its own,
-// and under it any files that were lost, which aren't in the count.
+// and under it any files that were lost.
 float DoneText(float x, float y, float w) {
     const Theme& t = g_gfx.theme;
     const Analysis& a = g_a;
-    std::wstring head = L"Extracted " + Plural(a.files - std::min(a.files, g_lostCount), L"file", L"files") + L" (" +
-                        Fmt(double(a.unpacked - std::min(a.unpacked, g_lostBytes))) + L") and deleted " +
+    std::wstring head = Extracted() + L" and deleted " +
                         (a.parts > 1 ? L"its parts." : a.rar ? L"the RAR." : L"the zip.");
     g_gfx.Text(head, Font::Body, R(x, y, w, 20), t.text2);
     g_gfx.Text(FitPath(a.dest, Font::Mono, w), Font::Mono, R(x, y + 23, w, 18), t.text1);
@@ -681,7 +733,7 @@ float DrawEnd(float W) {
             title = L"Done";
             if (g_lostCount) {
                 fg = t.warn; tint = t.warnTint; glyph = kGlyphWarning;
-                title = L"Done, but " + Plural(g_lostCount, L"file was", L"files were") + L" lost";
+                title = LostTitle();
             }
             buttons = {{kAnother, L"Extract another"}, {kOpen, L"Open folder"}};
             break;
@@ -692,7 +744,7 @@ float DrawEnd(float W) {
             break;
         case EndKind::Problem:
             fg = t.danger; tint = t.dangerTint; glyph = kGlyphWarning;
-            title = g_endTitle.empty() ? L"Couldn't finish extracting" : g_endTitle;
+            title = ProblemTitle();
             buttons = {{kAnother, L"Close"}, {kResume, L"Try again"}};
             break;
         case EndKind::CantOpen:
@@ -765,6 +817,82 @@ void LoadDrives() {
         ULARGE_INTEGER avail{}, total{};
         if (GetDriveTypeW(root) == DRIVE_FIXED && GetDiskFreeSpaceExW(root, &avail, &total, nullptr) && total.QuadPart)
             g_drives.push_back({DriveName(std::wstring(root, 2)), avail.QuadPart, total.QuadPart});
+    }
+}
+
+// ---- unfinished jobs ---------------------------------------------------------------------
+// Archives whose run started and didn't complete, so it can be resumed from the first screen:
+// value name = the archive's path, data = when the run started. Never the password.
+
+constexpr wchar_t kUnfinishedKey[] = L"Software\\ZeroZip\\Unfinished";
+constexpr size_t kMaxRecorded = 20, kMaxShown = kUnfinished2 - kUnfinished0 + 1;
+
+// The drive a path is on, as "C:\", or "" for a network path, which is never recorded or
+// touched: it could hang the window.
+std::wstring LocalRoot(std::wstring p) {
+    if (p.rfind(L"\\\\?\\", 0) == 0) p.erase(0, 4);   // a UNC one is left as "UNC\...", with no drive letter
+    if (p.size() < 3 || p[1] != L':') return L"";
+    std::wstring root = p.substr(0, 3);
+    return GetDriveTypeW(root.c_str()) == DRIVE_REMOTE ? L"" : root;
+}
+
+struct Recorded { uint64_t when; std::wstring path; };
+
+std::vector<Recorded> ReadRecorded() {   // newest first
+    std::vector<Recorded> out;
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kUnfinishedKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return out;
+    std::vector<wchar_t> name(16384);   // the longest a value name can be
+    for (DWORD i = 0;; i++) {
+        DWORD n = DWORD(name.size()), type = 0, size = sizeof(uint64_t);
+        uint64_t when = 0;
+        LSTATUS r = RegEnumValueW(key, i, name.data(), &n, nullptr, &type, reinterpret_cast<BYTE*>(&when), &size);
+        if (r == ERROR_MORE_DATA) continue;   // not one of ours
+        if (r != ERROR_SUCCESS) break;
+        if (type == REG_QWORD) out.push_back({when, std::wstring(name.data(), n)});
+    }
+    RegCloseKey(key);
+    std::sort(out.begin(), out.end(), [](const Recorded& a, const Recorded& b) { return a.when > b.when; });
+    return out;
+}
+
+void Forget(const std::wstring& path) { RegDeleteKeyValueW(HKEY_CURRENT_USER, kUnfinishedKey, path.c_str()); }
+
+void Remember() {
+    if (LocalRoot(g_a.zip).empty()) return;
+    // A resumed RAR goes by its first volume left, so the set's earlier entry goes.
+    if (g_a.rar)
+        for (auto& r : ReadRecorded())
+            if (lstrcmpiW(FolderOf(r.path).c_str(), FolderOf(g_a.zip).c_str()) == 0 &&
+                lstrcmpiW(ArchiveName(r.path).c_str(), g_a.name.c_str()) == 0)
+                Forget(r.path);
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    uint64_t when = uint64_t(now.dwHighDateTime) << 32 | now.dwLowDateTime;
+    RegSetKeyValueW(HKEY_CURRENT_USER, kUnfinishedKey, g_a.zip.c_str(), REG_QWORD, &when, sizeof when);
+    std::vector<Recorded> all = ReadRecorded();
+    for (size_t i = kMaxRecorded; i < all.size(); i++) Forget(all[i].path);
+}
+
+void LoadUnfinished() {
+    g_unfinished.clear();
+    for (auto& r : ReadRecorded()) {
+        if (g_unfinished.size() >= kMaxShown) break;
+        std::wstring root = LocalRoot(r.path);
+        ULARGE_INTEGER avail{};
+        // A drive that isn't here may come back, so its entry is kept.
+        if (root.empty() || GetDriveTypeW(root.c_str()) == DRIVE_NO_ROOT_DIR ||
+            !GetDiskFreeSpaceExW(root.c_str(), &avail, nullptr, nullptr))
+            continue;
+        HANDLE h = CreateFileW(r.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        else if (GetLastError() == ERROR_SHARING_VIOLATION) continue;   // another ZeroZip is extracting it
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        constexpr uint64_t hour = 3600ull * 10000000;
+        if (HasResumeData(r.path)) g_unfinished.push_back({r.path, ArchiveName(r.path)});
+        else if ((uint64_t(now.dwHighDateTime) << 32 | now.dwLowDateTime) - r.when > hour) Forget(r.path);   // one just starting in another window has none yet
     }
 }
 
@@ -951,6 +1079,8 @@ void SyncCaret() {
 void Go(Screen s) {
     if (s == Screen::Home) {
         LoadDrives();
+        LoadUnfinished();
+        g_resumeNow = false;
         g_readSeq++;   // a read still going is no longer wanted
         g_extractAfterUnlock = false;
         WipePassword();
@@ -987,6 +1117,7 @@ void ShowEnd(EndKind kind, std::wstring text, std::wstring title = L"") {
 // `same`: reading the archive that's already open again (a new folder, a resume, an unlock), so its password stays.
 void Read(std::wstring zip, std::wstring dest, bool same = false) {
     if (g_running) return;
+    g_resumeNow = false;   // a Resume sets it again after this
     if (!same) {
         g_extractAfterUnlock = false;
         WipePassword();
@@ -1042,18 +1173,39 @@ std::wstring CantOpenText(const std::wstring& err) {
     return err;
 }
 
+// Whether a plan is the stopped run carrying on, with no risk that wasn't agreed to already.
+bool AsAccepted(const Analysis& a, const Analysis& was) {
+    return a.resuming && a.punchFiles <= was.punchFiles && a.replaced <= was.replaced && a.sameSize <= was.sameSize &&
+           a.lostCount <= was.lostCount && (!a.solidRisk || was.solidRisk) && (a.sameVolume || !was.sameVolume);
+}
+
+// When it doesn't fit, the fixed drive with the most room that it would fit on.
+void SuggestDrive() {
+    if (g_a.problemCount || g_a.resuming || g_a.minFree >= int64_t(g_a.margin)) return;   // a resumed one's files are already in place
+    LoadDrives();
+    const Drive* best = nullptr;
+    for (auto& d : g_drives)
+        if (d.name != VolumeName() && d.free >= g_a.unpacked + g_a.margin && (!best || d.free > best->free)) best = &d;
+    if (best) g_otherDrive = best->name + L" has room for it (" + Fmt(double(best->free)) + L" free)";
+}
+
 void OnAnalysis(AnalysisResult* r) {
     // Only the latest request counts, and never while a run is going.
     if (!g_running && r->seq == g_readSeq && g_screen == Screen::Reading) {
         KillTimer(g_hwnd, kAnim);
         bool carryOn = g_extractAfterUnlock;   // Extract was pressed on the password: if it works, extract now
         g_extractAfterUnlock = false;
+        bool resumeNow = g_resumeNow;
+        g_resumeNow = false;
+        g_otherDrive.clear();
         if (r->ok) {
             g_a = std::move(r->a);
             g_namesHidden = false;
             if (g_a.badPassword) WipePassword();   // start the next try empty
+            SuggestDrive();
             Go(Screen::Ready);
             if (carryOn && g_a.encrypted && g_a.passwordOk && CanExtract()) StartRun();
+            else if (resumeNow && CanExtract() && AsAccepted(g_a, g_accepted)) StartRun();
         } else if (r->a.namesHidden) {   // a RAR with hidden file names: all there is to show is the password prompt
             g_a = std::move(r->a);
             if (g_a.name.empty()) g_a.name = g_zipName;
@@ -1128,9 +1280,47 @@ void Animate() {
     else g_top += (want - g_top) * (want > g_top ? .1 : .015);
 }
 
+// ---- the notification --------------------------------------------------------------------
+
+// The tray icon is only there to carry the notification. Both stay until the window is looked at again:
+// taking the icon away would also take the notification out of Windows' list.
+void RemoveTray() {
+    if (!g_tray) return;
+    NOTIFYICONDATAW n{sizeof n};
+    n.hWnd = g_hwnd;
+    n.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &n);
+    g_tray = false;
+}
+
+// Says a run has ended, if the window isn't the one being looked at.
+void Notify(const std::wstring& text) {
+    if (GetForegroundWindow() == g_hwnd && !IsIconic(g_hwnd)) return;   // a minimised window can still count as the foreground one
+    FLASHWINFO flash{sizeof flash, g_hwnd, FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0};
+    FlashWindowEx(&flash);
+    RemoveTray();
+    NOTIFYICONDATAW n{sizeof n};
+    n.hWnd = g_hwnd;
+    n.uID = 1;
+    n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP | NIF_INFO;
+    n.uCallbackMessage = WM_APP_TRAY;
+    n.hIcon = n.hBalloonIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                                             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+    n.dwInfoFlags = NIIF_USER | NIIF_RESPECT_QUIET_TIME;
+    wcsncpy_s(n.szTip, L"ZeroZip", _TRUNCATE);
+    wcsncpy_s(n.szInfoTitle, g_a.name.c_str(), _TRUNCATE);
+    wcsncpy_s(n.szInfo, text.c_str(), _TRUNCATE);
+    if (!Shell_NotifyIconW(NIM_ADD, &n)) return;   // the flash still says it
+    g_tray = true;
+    n.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &n);
+}
+
 void StartRun() {
     if (g_running || g_reading > 0 || upd::Installing()) return;
     g_running = true;
+    RemoveTray();
+    Remember();
     upd::SetExtracting(true);
     g_paused = false;
     g_prog = Progress();
@@ -1192,6 +1382,7 @@ void OnDone(RunResult* r) {
     g_lostBytes = r->lostBytes;
     g_lostName = r->lostName;
     if (r->ok) {
+        Forget(g_a.zip);
         WipePassword();
         ShowEnd(EndKind::Done, L"");
     } else if (r->stopped) {
@@ -1206,7 +1397,6 @@ void OnDone(RunResult* r) {
                                       (total - past == 1 ? L"is" : L"are") + L" still in " + left +
                                       L": resume now, or open it again later." + lost);
     } else {
-        FlashWindow(g_hwnd, TRUE);
         std::wstring name;
         if (DamagedFile(r->err, name))
             ShowEnd(EndKind::Problem,
@@ -1218,6 +1408,8 @@ void OnDone(RunResult* r) {
         else
             ShowEnd(EndKind::Problem, r->err);
     }
+    if (!r->stopped && !g_closing)
+        Notify(!r->ok ? ProblemTitle() : (g_lostCount ? LostTitle() : Extracted()) + L".");
     delete r;
     if (g_closing) DestroyWindow(g_hwnd);
 }
@@ -1311,7 +1503,25 @@ void Click(int id) {
             g_ex.Stop();
             break;
         case kOpen: ShellExecuteW(g_hwnd, L"open", g_a.dest.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
-        case kResume: Read(g_a.zip, g_a.dest, true); break;
+        case kResume:   // Resume carries on by itself; Try again, after a problem, stops at the plan
+            Read(g_a.zip, g_a.dest, true);
+            if (g_end == EndKind::Stopped) {
+                g_resumeNow = true;
+                g_accepted = g_a;
+                g_accepted.sameSize += g_prog.done;   // a RAR's extracted files are still in it, and are ours
+            }
+            break;
+        case kUnfinished0:
+        case kUnfinished1:
+        case kUnfinished2: {
+            size_t i = size_t(id - kUnfinished0);
+            if (i >= g_unfinished.size()) break;
+            Read(std::wstring(g_unfinished[i].path), L"");
+            g_resumeNow = true;
+            g_accepted = Analysis();   // nothing risky agreed to
+            g_accepted.sameVolume = true;
+            break;
+        }
         case kKeepOld:
             g_keepOld = !g_keepOld;
             Read(g_a.zip, g_a.dest, true);   // the plan's space figures depend on it
@@ -1351,7 +1561,7 @@ int HitAt(LPARAM lp) {
 }
 
 // Enter presses the screen's obvious next step, but never Extract: that deletes the zip,
-// so it takes a click or an explicit Tab to it.
+// so it takes a click or an explicit Tab to it. (Resume only carries on with what was already agreed to.)
 int DefaultButton() {
     for (auto& h : g_hits)
         if (h.enabled && (h.id == kBrowse || h.id == kOpen || h.id == kResume || h.id == kRetry)) return h.id;
@@ -1412,6 +1622,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_APP_FIT: {
+            if (IsIconic(hwnd)) {   // it has no size to change now; ask again once it's back
+                g_fitAsked = 0;
+                return 0;
+            }
             UINT dpi = GetDpiForWindow(hwnd);
             RECT r{0, 0, MulDiv(int(kWidth), int(dpi), 96), int(wp)};
             AdjustWindowRectExForDpi(&r, DWORD(GetWindowLongW(hwnd, GWL_STYLE)), FALSE, DWORD(GetWindowLongW(hwnd, GWL_EXSTYLE)), dpi);
@@ -1490,6 +1704,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (lp & 0x40000000) return 0;   // a held key repeats; never let that press a button
             if (wp == VK_TAB) {
                 MoveFocus(GetKeyState(VK_SHIFT) < 0);
+            } else if (wp == VK_SPACE && g_screen == Screen::Running && !(g_keyboard && g_focus)) {
+                if (!g_ex.Stopped()) Click(kPause);
             } else if (wp == VK_RETURN || wp == VK_SPACE) {
                 int id = g_keyboard && g_focus ? g_focus : wp == VK_RETURN ? DefaultButton() : int(kNone);
                 if (id) Click(id);
@@ -1515,6 +1731,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_ACTIVATE:
             g_active = LOWORD(wp) != WA_INACTIVE;
+            if (g_active && !HIWORD(wp)) RemoveTray();   // the high word: active, but minimised
             InvalidateRect(hwnd, nullptr, FALSE);
             break;
         case WM_DROPFILES: {
@@ -1544,6 +1761,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_APP_DONE:
             OnDone(reinterpret_cast<RunResult*>(lp));
+            return 0;
+        case WM_APP_TRAY:
+            switch (LOWORD(lp)) {
+                case NIN_BALLOONUSERCLICK:
+                case NIN_SELECT:
+                case NIN_KEYSELECT:
+                    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                    RemoveTray();
+                    break;
+            }
             return 0;
         case WM_APP_MENU:
             OnMenuSwitched(MenuResult(wp));
@@ -1591,6 +1819,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_DESTROY:
+            RemoveTray();
             WipePassword();
             PostQuitMessage(0);
             return 0;
@@ -1641,6 +1870,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     LocalFree(argv);
 
     LoadDrives();
+    LoadUnfinished();
     LoadMenu();
     upd::Init(g_hwnd);
     ShowWindow(g_hwnd, show);

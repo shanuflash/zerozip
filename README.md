@@ -32,6 +32,12 @@ The old `ZeroZip.exe` itself is not touched, since the installer doesn't know wh
 
 Use **Settings > Apps > Installed apps**, or run `unins000.exe` in the install folder. Uninstalling removes the program files, the Start menu entry and the right-click entry (for every user on Windows 11), plus the settings and `%LOCALAPPDATA%\ZeroZip` of the account that runs it. The `.zerozip` resume files next to your archives are left alone.
 
+## Resuming and notifications
+
+A stopped or interrupted job is listed on the first screen with a **Resume** button. The list is kept on your PC in `HKCU\Software\ZeroZip\Unfinished`, holds only archive paths and start times (none on network drives), and is removed on uninstall with the rest of the settings.
+
+If a job finishes or fails while ZeroZip is in the background, it flashes its taskbar button and shows a Windows notification. Space pauses and resumes.
+
 ## Right-click menu
 
 The switch on the first screen adds **Extract with ZeroZip** to the right-click menu of zip files and split zips (any part on Windows 11, the first part on Windows 10), for your Windows account only. It sits next to WinRAR or 7-Zip without changing which app opens zips.
